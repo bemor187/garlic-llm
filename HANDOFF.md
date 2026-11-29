@@ -110,8 +110,12 @@ All of it is under `-DGARLIC_VISION` (9B only, `#error` with `GARLIC_4B`). Witho
 
 ## Next steps (exact)
 
-1. Create `pc/vision_ref.py` modelled on `pc/qwen3_ref.py`; first target: patch embed + pos embed output vs HF (M1 Check A, layer 0).
-2. Create `tests/vision/` with 3 small PNGs and an HF dump script for reference outputs.
+M1–M4 host work is done (branch `wip/vision`): M1 Checks A and B, the M2 numeric check, the M3 host tests and the M4 host check all pass.
+
+1. **M1 Check C (optional).** `python tests/vision/hf_caption.py --snapshot D:/garlic-build/hf --offload D:/garlic-build/offload`. The last run ran out of RAM: the log in `tests/vision/out/check_c_shapes.log` stops at token 28 of the `hf` run on `shapes`. Close other programs or lower `--max-cpu`, and run one image at a time (`--images shapes`). Then add `--q8` for the M2 caption part.
+2. **M4 console checks.** Add the 3 `main.c` lines listed under M4 Check B (the `#include "vision_test.inc"` block after `kv_split_test()`'s definition, and `vision_test();` after its call, both under `#ifdef GARLIC_VISION`). Then run Check A (text greedy output bit-identical with and without `-DGARLIC_VISION`) and Check B (write the bundle with `tests/vision/make_vistest.py`, copy it to `/data/garlic_vistest.bin`, compare the first 16 tokens). Check B needs Check C's `out/<image>_c_hf_32.json`. Without it, compare the text only. Also measure GPU memory headroom with the 4 MiB `rope_mm` table.
+3. On the same console build, run the M3 console check: a `curl` with a data-URL image returns 400 `vision_not_built`, and a text-only request is unchanged.
+4. Then M5.
 
 ## Key files
 
