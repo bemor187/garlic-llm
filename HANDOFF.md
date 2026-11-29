@@ -54,6 +54,13 @@ Each milestone ends with a **check**; do not start the next milestone until it p
   Passed: exact on a 1-image prompt (212 tokens) and a 2-image prompt with text between (310 tokens); M-RoPE cos/sin vs `Qwen3_5TextRotaryEmbedding` max err 6e-8.
   Confirmed rule: image tokens get (t, h, w) = (s, s+row, s+col) on the merged grid; text after the image resumes at s + max(rows, cols). `<|vision_start|>`/`<|vision_end|>` are text positions.
 - **Check C:** full HF model, greedy 32 tokens on "Describe this image." matches between HF and ref-encoder-embeds fed into HF LLM.
+  Ran 2026-11-29 (`tests/vision/hf_caption.py`, bf16 LLM, disk offload `--max-cpu 2GiB`, ~64 s/token; log in `tests/vision/check_c.md`): **shapes PASS, tall PASS, sign FAIL.**
+  - shapes: 32/32 identical ("…solid **blue background**… **A red circle**"). Smallest margin 0.25 (token 8), held.
+  - tall: 32/32 identical ("…large, solid **orange triangle** with a thin black outline…"). Token 9 is an exact bf16 tie (margin 0.00) in both runs and broke the same way.
+  - sign: identical for 14 tokens, then differs at the 15th (the script prints 0-based "token 14"). There hf's top1/top2 logits **tie exactly** in bf16 (margin 0.00, picks 27034); ref picks 716 by 0.125 (one bf16 step). Both captions are correct ("road sign" + "PS4" text vs "light green background").
+  - Accuracy loop on sign: `--hf32` feeds HF's **own tower run in fp32** (rows from `hf_check.py`, `out/sign_hf.npy`) through the same `mm_encoder_outputs` path. It gives **the same 32 ids as ref** (margins within 0.25). So the split comes from the bf16 HF tower at an exact tie, not from `vision_ref.py`. Check A's per-block dump had already found no diverging op. Nothing to fix in the reference.
+  - Open: the gate "32 ids identical vs the bf16 tower" cannot be met where the bf16 tower sits on an exact tie. Decide whether to restate it (e.g. vs the fp32 HF tower, or identical up to the first token with margin < 1 bf16 step). Until then sign stays FAIL.
+  - Memory: private bytes spike to 10–14 GB once or twice per token (5.9 GB baseline, 7.6 GB with the fp64 ref tower loaded); free RAM dipped to 1.6 GB once at load. Claude Code killed one run as a background task, so run these in a plain PowerShell window (not cmd: `Tee-Object` is PowerShell only).
 
 ### M2 — Converter (`pc/convert_vision.py`)
 - [x] Write `qwen3.5-9b-vis.bin` + `vis.idx`. `pc/convert_vision.py` (format in its docstring): index magic `PMVS` v1, 12 config u32, 333 `<QQIIQI>` records; blocks start on 4 KiB, one contiguous run each.
@@ -110,10 +117,10 @@ All of it is under `-DGARLIC_VISION` (9B only, `#error` with `GARLIC_4B`). Witho
 
 ## Next steps (exact)
 
-M1–M4 host work is done (branch `wip/vision`): M1 Checks A and B, the M2 numeric check, the M3 host tests and the M4 host check all pass.
+M1–M4 host work is done (branch `wip/vision`): M1 Checks A and B, the M2 numeric check, the M3 host tests and the M4 host check all pass. M1 Check C ran: 2 of 3 pass, sign fails at a bf16 tie (details under M1).
 
-1. **M1 Check C (optional).** `python tests/vision/hf_caption.py --snapshot D:/garlic-build/hf --offload D:/garlic-build/offload`. The last run ran out of RAM: the log in `tests/vision/out/check_c_shapes.log` stops at token 28 of the `hf` run on `shapes`. Close other programs or lower `--max-cpu`, and run one image at a time (`--images shapes`). Then add `--q8` for the M2 caption part.
-2. **M4 console checks.** Add the 3 `main.c` lines listed under M4 Check B (the `#include "vision_test.inc"` block after `kv_split_test()`'s definition, and `vision_test();` after its call, both under `#ifdef GARLIC_VISION`). Then run Check A (text greedy output bit-identical with and without `-DGARLIC_VISION`) and Check B (write the bundle with `tests/vision/make_vistest.py`, copy it to `/data/garlic_vistest.bin`, compare the first 16 tokens). Check B needs Check C's `out/<image>_c_hf_32.json`. Without it, compare the text only. Also measure GPU memory headroom with the 4 MiB `rope_mm` table.
+1. **M1 Check C: done** (shapes, tall pass; sign fails at an exact bf16 tie, explained by the `--hf32` run; see M1). Open: restate the sign gate or accept it. The M2 `--q8` caption part is **not run yet**: copy `models/qwen3.5-9b-vis.bin` + `.json` into the worktree's `models/` (gitignored), then `hf_caption.py ... --images <image> --q8` one image at a time; the saved hf/ref runs in `out/` are reused, so it costs one greedy run (~40 min) per image.
+2. **M4 console checks.** Check C's `out/<image>_c_hf_32.json` files now exist (in the `vision-wt` worktree) for `make_vistest.py`. For `sign`, the console is fed ref rows, so expect it to follow `sign_c_ref_32.json` (= hf32) from the 15th token, not the hf ids. Add the 3 `main.c` lines listed under M4 Check B (the `#include "vision_test.inc"` block after `kv_split_test()`'s definition, and `vision_test();` after its call, both under `#ifdef GARLIC_VISION`). Then run Check A (text greedy output bit-identical with and without `-DGARLIC_VISION`) and Check B (write the bundle with `tests/vision/make_vistest.py`, copy it to `/data/garlic_vistest.bin`, compare the first 16 tokens). Check B needs Check C's `out/<image>_c_hf_32.json`. Without it, compare the text only. Also measure GPU memory headroom with the 4 MiB `rope_mm` table.
 3. On the same console build, run the M3 console check: a `curl` with a data-URL image returns 400 `vision_not_built`, and a text-only request is unchanged.
 4. Then M5.
 
