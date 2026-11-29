@@ -6,7 +6,7 @@ This tree is a fork of [leonardo-alegria/garlic-llm](https://github.com/leonardo
 
 **A 9-billion-parameter language model running on a PS4. Offline.**
 
-DarkGarlic LLM is a homebrew app for the PlayStation 4. It runs [Qwen3.5-9B](https://huggingface.co/Qwen) on the console's own GPU, with no PC and no internet while it runs. It also listens, talks, and runs the Python it writes.
+DarkGarlic LLM is a homebrew app for the PlayStation 4. It runs an abliterated [Qwen3.5-9B](https://huggingface.co/huihui-ai/Huihui-Qwen3.5-9B-abliterated) on the console's own GPU, with no PC and no internet while it runs. It also listens, talks, and runs the Python it writes.
 
 [Website](https://garlicllm.dev) · [Download](#install) · [Demo video](https://garlicllm.dev/#demo) · [Support the project](#support)
 
@@ -18,7 +18,7 @@ DarkGarlic LLM is a homebrew app for the PlayStation 4. It runs [Qwen3.5-9B](htt
 
 | Feature | Details |
 |---|---|
-| **Text chat** | Qwen3.5-9B at 31–39 tokens/s, and up to 43 tokens/s on code. 16K-token context. |
+| **Text chat** | Abliterated Qwen3.5-9B. The original weights, measured by Leonardo Alegría on a base or Slim PS4, do 31–39 tokens/s in chat and up to 43 tokens/s on code. 16K-token context. |
 | **Voice conversation** | Speak and it answers aloud (Chatterbox) in Spanish, English, Portuguese, Russian, Italian, French and German. |
 | **Dictation** | Hold a button and talk instead of typing (Parakeet TDT 0.6B v3), in 25 European languages. |
 | **Python mode** | Ask for a program. It writes MicroPython and the console runs it. |
@@ -39,9 +39,9 @@ Other firmware versions are not tested yet. If you try one, please [open an issu
 
 ## Install
 
-1. Download the all-in-one package (about 5.7 GB, models inside) from [Hugging Face](https://huggingface.co/garlic-llm/garlic-llm-ps4).
-2. Copy the PKG to the console and install it like any other homebrew package (*Settings → Debug Settings → Game → Package Installer*).
-3. Open **DarkGarlic LLM** from the home screen. The first screen loads the model; after that it needs no PC and no connection.
+1. Download [`DarkGarlic-LLM-1.20-full.pkg`](https://huggingface.co/bemor187/darkgarlic-llm-ps4/resolve/main/DarkGarlic-LLM-1.20-full.pkg) (5,662,638,080 bytes). SHA-256 `c387e47009a2a2aeb1a36bf1952ec044a44af7c55751e33e02e6c4000a67bdd3`. The page is [bemor187/darkgarlic-llm-ps4](https://huggingface.co/bemor187/darkgarlic-llm-ps4).
+2. Copy the PKG to an exFAT USB drive and install it (*Settings → Debug Settings → Game → Package Installer*).
+3. Open **DarkGarlic LLM** from the home screen. The model, dictation, and speech are inside the package. The empty screen says **Abliterated Qwen3.5-9B on your PS4's GPU.**
 
 **Updating.** Download the new package and install it over the old one. The models are inside, so there is nothing else to copy.
 
@@ -120,6 +120,20 @@ curl http://192.168.1.5:8080/v1/chat/completions \
 - Reasoning is off. Only `n = 1` is supported; `tools`, `logprobs` and similar parameters are ignored.
 - For an API key, put it in `/data/garlic_api_key.txt` on the console. Requests then need `Authorization: Bearer <key>`. Without that file, anyone on your network can use the API while it is on, and clients that insist on a key accept any text.
 - If the screen shows `API · :8080`, the app could not read the console's address: it is in *Settings → Network → View Connection Status*.
+- The model id is `Abliterated Qwen3.5-9B`.
+
+## Files on the console
+
+These are optional. The app creates the last two itself.
+
+| File | What it does |
+|---|---|
+| `/data/garlic_system.txt` | Replaces the built-in system prompt. One plain-text file, up to about 1,500 bytes. Delete it to go back to the built-in prompt. A new chat picks it up. |
+| `/data/garlic_temp.txt` | The last temperature from L2 / R2. The app writes it and reads it on the next start. |
+| `/data/garlic_transcript.txt` | The chat on screen, rewritten when a reply finishes and when △ starts a new chat. `You` and `DarkGarlic` mark the turns. |
+| `/data/garlic_api.txt` | `1` keeps the API on at the next start. |
+| `/data/garlic_api_key.txt` | One line. Requests then need `Authorization: Bearer <that line>`. |
+| `/data/garlic_think.txt` | A number from 64 to 4096: how many tokens a thought may use. |
 
 ## Build from source
 
