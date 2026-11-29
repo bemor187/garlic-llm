@@ -674,18 +674,76 @@ static void hist_ahead(int tokens) {
 static uint32_t sys_ids[1024];
 static int sys_n, sys_pre;
 
-#define SYSTEM_PROMPT_TEXT tr(S_SYSTEM_PROMPT)
 #define PY_FIX_MSG_TEXT tr(S_PY_FIX_MSG)
 #define PY_FIX_ASK_TEXT tr(S_PY_FIX_ASK)
+#define SYSTEM_FILE "/data/garlic_system.txt"   // optional replacement for the built-in system prompt
+#define TEMP_FILE "/data/garlic_temp.txt"       // last L2/R2 temperature, kept for the next start
+#define TRANSCRIPT_FILE "/data/garlic_transcript.txt"
+
+static char custom_system[1536];
+static int custom_system_on;
+
+static const char* system_text(void) { return custom_system_on ? custom_system : tr(S_SYSTEM_PROMPT); }
+
+static void system_config(void) {
+    size_t sz = 0;
+    char* f = (char*)read_all(SYSTEM_FILE, &sz);
+    custom_system_on = 0;
+    if (f && sz) {
+        size_t n = sz < sizeof(custom_system) - 1 ? sz : sizeof(custom_system) - 1;
+        while (n && (f[n - 1] == '\n' || f[n - 1] == '\r' || f[n - 1] == ' ')) n--;
+        if (n) {
+            memcpy(custom_system, f, n);
+            custom_system[n] = 0;
+            custom_system_on = 1;
+        }
+    }
+    free(f);
+    say("system prompt: %s", custom_system_on ? SYSTEM_FILE : "built in");
+}
 
 static int system_ids(uint32_t* ids, int max) {
+    if (max < 8) return 0;
     int n = 0;
     ids[n++] = IM_START;
-    n = encode_into(ids, n, max, "system\n");
-    n = encode_into(ids, n, max, SYSTEM_PROMPT_TEXT);
+    n = encode_into(ids, n, max - 2, "system\n");
+    n = encode_into(ids, n, max - 2, system_text());
+    if (n > max - 2) n = max - 2;
     ids[n++] = IM_END;
     n = encode_into(ids, n, max, "\n");
-    return n;
+    return n > max ? max : n;
+}
+
+static void temp_load(void) {
+    size_t sz = 0;
+    char* f = (char*)read_all(TEMP_FILE, &sz);
+    if (f && sz) {
+        char b[16] = {0};
+        memcpy(b, f, sz < 15 ? sz : 15);
+        float t = (float)atof(b);
+        if (t >= 0.0f && t <= 1.5f) view.temperature = t;
+    }
+    free(f);
+    say("temperature: %.1f%s", view.temperature, (f && sz) ? " from " TEMP_FILE : "");
+}
+
+static void temp_save(void) {
+    char b[16];
+    int n = snprintf(b, sizeof(b), "%.1f\n", view.temperature);
+    int f = open(TEMP_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (f >= 0) write(f, b, n > 0 ? n : 0), close(f);
+}
+
+static void transcript_save(void) {
+    int f = open(TRANSCRIPT_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (f < 0) return;
+    for (int i = 0; i < n_msgs; i++) {
+        const char* who = msgs[i].who == MSG_USER ? "You\n" : msgs[i].who == MSG_AI ? "DarkGarlic\n" : "Note\n";
+        write(f, who, strlen(who));
+        if (msgs[i].text && msgs[i].len) write(f, msgs[i].text, msgs[i].len);
+        write(f, "\n\n", 2);
+    }
+    close(f);
 }
 
 static void system_ahead(int tokens) {
@@ -946,7 +1004,8 @@ static void finish_turn(int ended_by_model) {
     double t_ans = now() - (think_turn && !thinking ? think_t1 : reply_t0);
     say("reply of %d tokens (%s, %.1f tokens/s in the engine, %.1f on screen, T %.1f): %.300s", reply_tokens,
         ended_by_model ? "ended" : "stopped", view.tok_per_s, t_ans > 0 ? reply_tokens / t_ans : 0.0, view.temperature,
-        msgs[n_msgs - 1].text);
+        n_msgs ? msgs[n_msgs - 1].text : "");
+    transcript_save();
 #ifdef GARLIC_SPEC
     if (spec_active(&eng)) {
         char sl[300];
@@ -1957,6 +2016,8 @@ int main(void) {
     ((int32_t(*)(size_t*))sceKernelAvailableFlexibleMemorySize)(&flex1);
     say("voice %s; system RAM free: %u MiB", tts_ready ? "ready" : "not available", (unsigned)(flex1 >> 20));
     view.temperature = 0.7f;
+    temp_load();
+    system_config();
     think_config();
     api_set_model(MODEL_NAME);
     api_config();   // the OpenAI-compatible API (api.h), if it was left on; its jobs run in the loop below
@@ -1994,6 +2055,7 @@ int main(void) {
             push_to_talk();
             prev = read_buttons();
         } else if (pressed & ORBIS_PAD_BUTTON_TRIANGLE) {
+            if (n_msgs) transcript_save();
             msgs_clear();
             pos = 0;
             need_close = 0;
@@ -2009,6 +2071,7 @@ int main(void) {
         }
         if (pressed & ORBIS_PAD_BUTTON_L2) view.temperature = view.temperature > 0.05f ? view.temperature - 0.1f : 0.0f;
         if (pressed & ORBIS_PAD_BUTTON_R2) view.temperature = view.temperature < 1.45f ? view.temperature + 0.1f : 1.5f;
+        if (pressed & (ORBIS_PAD_BUTTON_L2 | ORBIS_PAD_BUTTON_R2)) temp_save();
         int up = (buttons & ORBIS_PAD_BUTTON_UP) != 0, down = (buttons & ORBIS_PAD_BUTTON_DOWN) != 0;
         scroll_held = up || down ? scroll_held + 1 : 0;
         int step = 14 + (scroll_held > 40 ? 40 : scroll_held);   // speeds up while held
