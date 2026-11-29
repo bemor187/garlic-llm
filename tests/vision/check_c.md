@@ -16,3 +16,11 @@
 
 - note: "token 14" is 0-based (the 15th token). There hf's top1/top2 logits tie exactly in bf16 (margin 0.00: hf picks 27034); ref picks 716 by 0.125 (one bf16 step). Tokens 1-14 match, with margins within one step of each other.
 
+## tall (114 prompt tokens, grid [1, 24, 16])
+
+- greedy 32 tokens: IDENTICAL
+- hf : 'This image features a bold, geometric composition centered around a large, solid **orange triangle** with a thin black outline. The triangle is oriented with its base horizontal'
+- ref: 'This image features a bold, geometric composition centered around a large, solid **orange triangle** with a thin black outline. The triangle is oriented with its base horizontal'
+- smallest top1-top2 logit margin: hf 0.00, ref 0.00
+- seconds: prefill 182, per token 64.5 (disk offload, --max-cpu 2GiB)
+
