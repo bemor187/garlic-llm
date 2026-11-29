@@ -36,8 +36,10 @@ Estimates (arithmetic, not measured): vision tower ≈ 0.45B params → ≈ 250 
 Each milestone ends with a **check**; do not start the next milestone until it passes.
 
 ### M0 — Weights available
-- [ ] Confirm the local HF snapshot has the shards holding `model.visual.*` (`grep '"model.visual' model.safetensors.index.json`, then check those shard files exist).
+- [x] Confirm the local HF snapshot has the shards holding `model.visual.*` (`grep '"model.visual' model.safetensors.index.json`, then check those shard files exist).
+  Done: snapshot at `D:\garlic-build\hf` (HF revision `05b9e7c9b978…`, not under `models/`; `models/Qwen3.5-9B/` holds only the index). All 333 `model.visual.*` tensors are BF16 in `model.safetensors-00004-of-00004.safetensors` (SHA-256 `f95d920c…` matches the download metadata). 0.456B params.
 - **Check:** `python -c` load of `model.visual.blocks.0.attn.qkv.weight` succeeds; shape printed.
+  Passed: `(3456, 1152)` BF16, finite, abs mean 0.01152 (read with `pc/local_qwen35_9b.py::ShardStore`).
 
 ### M1 — PC reference (`pc/vision_ref.py`, NumPy, like `pc/qwen3_ref.py`)
 - [ ] Preprocess (resize, normalize, patchify incl. temporal dup), patch embed, pos-embed interpolation, 27 blocks with 2D RoPE, merger.
@@ -83,15 +85,14 @@ Each milestone ends with a **check**; do not start the next milestone until it p
 
 ## Blockers / open questions
 
-- Unknown whether the local snapshot used by `pc/local_qwen35_9b.py` includes the vision shards (M0).
+- Snapshot path: `D:\garlic-build\hf`. `default_snapshot()` in `pc/local_qwen35_9b.py` does not find it; pass `--snapshot`.
 - Memory headroom on base PS4 for activations + 196 extra KV entries not measured; streaming design assumes it fits.
 - HF `get_rope_index` behaviour for Qwen3.5 (text position after an image) must be confirmed in M1 Check B, not assumed.
 
 ## Next steps (exact)
 
-1. `grep -o '"model.visual[^"]*": "[^"]*"' models/Huihui-Qwen3.5-9B-abliterated/model.safetensors.index.json | sort -u -t: -k2 | head` → list shards; confirm they exist (M0).
-2. Create `pc/vision_ref.py` modelled on `pc/qwen3_ref.py`; first target: patch embed + pos embed output vs HF (M1 Check A, layer 0).
-3. Create `tests/vision/` with 3 small PNGs and an HF dump script for reference outputs.
+1. Create `pc/vision_ref.py` modelled on `pc/qwen3_ref.py`; first target: patch embed + pos embed output vs HF (M1 Check A, layer 0).
+2. Create `tests/vision/` with 3 small PNGs and an HF dump script for reference outputs.
 
 ## Key files
 
