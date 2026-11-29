@@ -19,6 +19,9 @@
 #define API_ASSETS "/app0/assets"
 #define API_KEY_FILE "/data/garlic_api_key.txt"   // optional: if it holds a key, requests need "Authorization: Bearer <key>"
 #define API_MAX_BODY (1 << 20)
+#ifndef API_VISION
+#define API_VISION 0   // 1 once the vision encoder is in the build (HANDOFF.md M5); until then images get a 400
+#endif
 
 // Socket constants that the SDK's headers do not name (the BSD values the console's libSceNet uses)
 #define API_SOL_SOCKET 0xffff
@@ -143,6 +146,11 @@ static void serve_chat(int fd, HttpRequest* req) {
         return;
     }
     free(pool);
+    if (cr.n_images && !API_VISION) {
+        reply_json_error(fd, 400, "Bad Request", "This build cannot read images yet (no vision encoder): send text only.",
+                         "invalid_request_error", "vision_not_built");
+        return;
+    }
     ApiJob* job = calloc(1, sizeof(ApiJob));
     char* body = malloc(req->body_len + 1);
     if (!job || !body) {
@@ -170,7 +178,7 @@ static void serve_chat(int fd, HttpRequest* req) {
                          "busy");
         return;
     }
-    say("api: chat request, %zu bytes, %s", req->body_len, cr.stream ? "streamed" : "whole reply");
+    say("api: chat request, %zu bytes, %d image(s), %s", req->body_len, cr.n_images, cr.stream ? "streamed" : "whole reply");
     // the main loop writes the reply to fd; the connection is closed here once it is written
     while (!job->done) sceKernelUsleep(5000);
     free(job->body);

@@ -57,8 +57,26 @@ int json_get(const JNode* pool, int obj, const char* key);
 // Appends the decoded text of a string node to out (escapes, \uXXXX and surrogate pairs turned into UTF-8).
 void json_str_sb(const JNode* pool, int node, Sb* out);
 // The text of one chat message: its role (copied into role, NUL-terminated) and its content into out. Content may be
-// a string or an array of parts (their "text" parts are joined). Returns 0, or -1 if the message is malformed.
+// a string or an array of parts (their "text" parts are joined; image parts are read with api_image_part).
+// Returns 0, or -1 if the message is malformed.
 int api_message(const JNode* pool, int msg, char* role, size_t rcap, Sb* out);
+
+// ---- images in messages (vision) ----------------------------------------------------------------------------------
+// A content part {"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}} (image_url may also be the
+// URL string itself). Only data: URLs: the console answers offline, so http(s) URLs are refused, never fetched.
+enum { API_IMG_NONE, API_IMG_PNG, API_IMG_JPEG, API_IMG_GIF, API_IMG_BMP };
+#define API_MAX_IMAGES 4
+
+// Standard base64 (padding optional, whitespace skipped) into out (room for n * 3 / 4 bytes). Returns the byte
+// count, or (size_t)-1 if in is not base64.
+size_t api_base64_decode(const char* in, size_t n, uint8_t* out);
+// The format from the first bytes (API_IMG_NONE if none the decoder reads).
+int api_image_sniff(const uint8_t* p, size_t n);
+// 1 if part (a content part object) is an image part, 0 if not.
+int api_is_image_part(const JNode* pool, int part);
+// Decodes an image part's data URL into bytes (appended) and its format into *kind. Returns 0, or -1 with the
+// reason in err (a fixed string, for the 400 answer).
+int api_image_part(const JNode* pool, int part, Sb* bytes, int* kind, const char** err);
 
 // ---- JSON writers used by the API ------------------------------------------------------------------------------------
 // The JSON of GET /v1/models: one model, the one loaded.
@@ -83,10 +101,12 @@ typedef struct {
     int stream;                 // 0 or 1
     unsigned seed;              // default 0 = the engine's own seed
     int has_seed;
+    int n_images;               // image parts over all messages (each one checked: data URL, base64, known format)
 } ChatRequest;
 
 // Reads a chat.completions body. Returns 0 if valid (fills req; messages are pool nodes, each an object with role
-// and content), or -1 with the reason in err (a fixed string, for the 400 answer).
+// and content; every content part is a text or a valid image part), or -1 with the reason in err (a fixed string,
+// for the 400 answer). Whether this build can use the images is the caller's business (n_images).
 int api_chat_parse(const char* body, size_t len, JNode* pool, int max, ChatRequest* req, const char** err);
 
 #endif

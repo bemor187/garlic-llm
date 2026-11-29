@@ -9,6 +9,16 @@
 #if !defined(GARLIC_4B)
 #define GARLIC_SPEC 1
 #endif
+// Image input (HANDOFF.md, vision): the 9B app built with -DGARLIC_VISION. Off by default: without it nothing below
+// marked GARLIC_VISION is compiled, so text builds are the same code as before.
+#if defined(GARLIC_VISION) && defined(GARLIC_4B)
+#error "GARLIC_VISION is for the 9B (Qwen3.5-9B's vision tower)"
+#endif
+#ifdef GARLIC_VISION
+#include "mrope.h"
+#define ENGINE_MAX_IMAGES 16       // images in one conversation (KV cache)
+#define ENGINE_IMAGE_PAD 248056u   // <|image_pad|>
+#endif
 
 typedef struct {
     char name[32];
@@ -171,7 +181,16 @@ typedef struct {
     volatile uint32_t* label;
     volatile uint64_t* stamps;
     uint64_t model, rope, layer_cache, attn_part;
-    uint64_t *kc, *vc;            // per layer: KV cache (full attention) or conv state / delta-rule state (DeltaNet)
+#ifdef GARLIC_VISION
+    // Images in the conversation, sorted by slot (engine_image). While there is any, the attention kernels take
+    // rope_mm, the M-RoPE row of every KV slot (chat/mrope.h), instead of rope (row = position): image tokens have
+    // 3D positions and the text after them is shifted. Images whose rows are set are still to be written by the
+    // next engine_run.
+    uint64_t rope_mm;
+    int mm_on, nmm;
+    MmImage mm[ENGINE_MAX_IMAGES];
+#endif
+    uint64_t *kc, *vc;           // per layer: KV cache (full attention) or conv state / delta-rule state (DeltaNet)
     uint64_t conv_n, state_bytes;
     // Qwen3.5: each full layer's cache is two halves (ATTN_SPLIT in shaders/attn.h); the second halves of all the
     // layers form one block [kv_hi, kv_hi + kv_split) that may be lent out while the context stays under max_seq / 2
@@ -233,6 +252,14 @@ int engine_init(Engine* e, const char* assets_dir, ProgressFn progress, void* us
 // temperature 0 = greedy. Returns 0 and the sampled token in *next, or -1 with e->error set.
 // (n >= 4 goes through the layers in batches of up to 32 tokens, shaders/prefill.h, unless e->pf_off.)
 int engine_run(Engine* e, const uint32_t* tokens, int n, int pos0, float temperature, uint32_t seed, uint32_t* next);
+#ifdef GARLIC_VISION
+// An image for the next engine_run: its lh x lw <|image_pad|> tokens (merged grid, row-major) are at KV slots
+// [slot0, slot0 + lh * lw), inside that run, and take the rows [lh * lw][hidden] (floats in host memory, kept by
+// the caller until engine_run returns: the vision tower's output) instead of their embedding. Several images may
+// be given before one run. Images already in the conversation at slot0 or later are forgotten; so are those an
+// engine_run writes over (a conversation that goes back), and all of them on engine_reset. 0, or -1 with e->error.
+int engine_image(Engine* e, int slot0, int lh, int lw, const float* rows);
+#endif
 // The token id of an lm_head row (rows are ids unless lm_head is trimmed: Engine.ids), and the row of a token id
 // (-1 if that token is not in lm_head: it can be read but not written).
 uint32_t engine_token_of(const Engine* e, uint32_t row);

@@ -260,7 +260,7 @@ static void mtp_rows(Engine* e, uint64_t E, uint64_t Hs, uint32_t c, uint32_t i0
     for (uint32_t r = 0; r < c; r++) {
         uint64_t q = e->pf_a + (uint64_t)r * ld * 4;
         dispatch(e, e->k_qk_tq,
-                 args(e, "pppppppuuufp", q, SW(e, MT_Q_NORM), SW(e, MT_K_NORM), e->rope, s->kc, s->vc, e->tq_tab, i0 + r,
+                 args(e, "pppppppuuufp", q, SW(e, MT_Q_NORM), SW(e, MT_K_NORM), ROPE(e), s->kc, s->vc, e->tq_tab, i0 + r,
                       e->n_heads, e->n_kv, (double)e->eps, s->tq_split),
                  G, 64);
     }
@@ -422,7 +422,7 @@ static int spec_verify(Engine* e, uint32_t tok, uint32_t pos, uint32_t K, float 
             mmr(e, b + 4, e->pf_xn, e->pf_a, n, 0);
             for (uint32_t r = 0; r < n; r++)
                 dispatch(e, e->k_qk_tq,
-                         args(e, "pppppppuuufp", e->pf_a + (uint64_t)r * ld * 4, W(e, b + 2), W(e, b + 3), e->rope, kc, vc,
+                         args(e, "pppppppuuufp", e->pf_a + (uint64_t)r * ld * 4, W(e, b + 2), W(e, b + 3), ROPE(e), kc, vc,
                               e->tq_tab, pos + r, e->n_heads, e->n_kv, (double)e->eps, e->tq_split),
                          G, 64);
             for (uint32_t r = 0; r < n; r++) {
