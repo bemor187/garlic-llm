@@ -24,3 +24,12 @@
 - smallest top1-top2 logit margin: hf 0.00, ref 0.00
 - seconds: prefill 182, per token 64.5 (disk offload, --max-cpu 2GiB)
 
+## sign (198 prompt tokens, grid [1, 20, 36])
+
+- greedy 32 tokens: DIFFER from token 14
+- hf : 'This is a simple, stylized illustration of a **road sign** displaying the text **“PS4”**.\n\n### Key elements:\n- **Background**: A'
+- ref: 'This is a simple, stylized illustration of a **road sign** set against a solid **light green background**.\n\nThe sign itself is rectangular with a **'
+- hf32: 'This is a simple, stylized illustration of a **road sign** set against a solid **light green background**.\n\nThe sign itself is rectangular with a **' (same as hf for the first 14 tokens, as ref for the first 32; smallest margin 0.12)
+- smallest top1-top2 logit margin: hf 0.00, ref 0.12
+- seconds: prefill 252, per token 64.5 (disk offload, --max-cpu 2GiB)
+

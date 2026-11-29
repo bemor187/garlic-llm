@@ -5,6 +5,8 @@ image rows differ:
   hf   pixel_values -> the model's own model.visual (bf16)
   ref  pc/vision_ref.py in fp64 on the same pixel_values, passed as mm_encoder_outputs
   q8   (--q8, M2 check) pc/vision_ref.py in fp32 on the q8i file from pc/convert_vision.py; reported, not gated
+  hf32 (--hf32, accuracy loop) HF's own tower run in fp32, rows from hf_check.py (out/<image>_hf.npy); tells
+       whether an hf/ref split comes from the bf16 tower's rounding; reported, not gated
 Prompt: chat template, user = [image, "Describe this image."], thinking off (as the app runs).
 Pass: the 32 greedy token ids are identical.
 
@@ -59,6 +61,8 @@ def main():
     ap.add_argument("--tokens", type=int, default=32)
     ap.add_argument("--images", nargs="+", default=["shapes", "sign", "tall"])
     ap.add_argument("--q8", action="store_true", help="also caption with the q8i vision file (M2 check)")
+    ap.add_argument("--hf32", action="store_true",
+                    help="also caption with HF's fp32 tower rows from hf_check.py (out/<image>_hf.npy)")
     a = ap.parse_args()
     from PIL import Image
     from transformers import AutoProcessor, Qwen3_5ForConditionalGeneration
@@ -66,7 +70,7 @@ def main():
 
     proc = AutoProcessor.from_pretrained(a.snapshot)
     vcfg = json.loads((a.snapshot / "config.json").read_text(encoding="utf-8"))["vision_config"]
-    ref = vr.VisionTower(vr.Weights(a.snapshot), vcfg, dtype=np.float64)
+    ref = None  # fp64 tower, built only when a ref run is not saved yet (its forward holds ~3.6 GB)
     a.offload.mkdir(parents=True, exist_ok=True)
     t = time.time()
     model = Qwen3_5ForConditionalGeneration.from_pretrained(
@@ -96,8 +100,12 @@ def main():
             return r
 
         hf_ids, hf_m, hf_s = run("hf", pixel_values=b["pixel_values"])
-        emb = ref.forward(b["pixel_values"].numpy().astype(np.float64), tuple(b["image_grid_thw"][0].tolist()))
-        enc = {"image": BaseModelOutputWithPooling(pooler_output=(torch.from_numpy(emb).float(),))}
+        enc = None  # not needed when the ref run is reused
+        if not (HERE / "out" / f"{name}_c_ref_{a.tokens}.json").exists():
+            if ref is None:
+                ref = vr.VisionTower(vr.Weights(a.snapshot), vcfg, dtype=np.float64)
+            emb = ref.forward(b["pixel_values"].numpy().astype(np.float64), tuple(b["image_grid_thw"][0].tolist()))
+            enc = {"image": BaseModelOutputWithPooling(pooler_output=(torch.from_numpy(emb).float(),))}
         ref_ids, ref_m, ref_s = run("ref", mm_encoder_outputs=enc)
         if a.q8:
             import convert_vision as cv
@@ -106,16 +114,26 @@ def main():
             e8 = q8t.forward(b["pixel_values"].numpy().astype(np.float32), tuple(b["image_grid_thw"][0].tolist()))
             q8_ids, q8_m, _ = run("q8", mm_encoder_outputs={"image": BaseModelOutputWithPooling(
                 pooler_output=(torch.from_numpy(e8).float(),))})
+        if a.hf32:
+            e32 = np.load(HERE / "out" / f"{name}_hf.npy")
+            n_img = int((b["input_ids"] == vr.IMAGE_PAD).sum())
+            if e32.shape != (n_img, model.config.text_config.hidden_size):
+                sys.exit(f"out/{name}_hf.npy has shape {e32.shape}, prompt has {n_img} image tokens")
+            h32_ids, h32_m, _ = run("hf32", mm_encoder_outputs={"image": BaseModelOutputWithPooling(
+                pooler_output=(torch.from_numpy(e32).float(),))})
         same = hf_ids == ref_ids
         first_diff = next((i for i, (x, y) in enumerate(zip(hf_ids, ref_ids)) if x != y), None)
         all_ok &= same
         dec = lambda ids: proc.tokenizer.decode(ids)
+        agree = lambda x, y: next((i for i, (p, q) in enumerate(zip(x, y)) if p != q), len(x))
         lines = [f"## {name} ({b['input_ids'].shape[1]} prompt tokens, grid {b['image_grid_thw'][0].tolist()})", "",
                  f"- greedy {a.tokens} tokens: {'IDENTICAL' if same else f'DIFFER from token {first_diff}'}",
                  f"- hf : {dec(hf_ids)!r}", f"- ref: {dec(ref_ids)!r}",
                  *([f"- q8 : {dec(q8_ids)!r} (same as hf for the first "
                     f"{next((i for i, (x, y) in enumerate(zip(hf_ids, q8_ids)) if x != y), len(hf_ids))} tokens)"]
                    if a.q8 else []),
+                 *([f"- hf32: {dec(h32_ids)!r} (same as hf for the first {agree(hf_ids, h32_ids)} tokens, as ref for "
+                    f"the first {agree(ref_ids, h32_ids)}; smallest margin {min(h32_m):.2f})"] if a.hf32 else []),
                  f"- smallest top1-top2 logit margin: hf {min(hf_m):.2f}, ref {min(ref_m):.2f}",
                  f"- seconds: prefill {hf_s[0]:.0f}, per token {np.mean(hf_s[1:]):.1f} (disk offload, --max-cpu {a.max_cpu})", ""]
         print("\n".join(lines), flush=True)
