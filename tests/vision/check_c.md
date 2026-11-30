@@ -53,3 +53,12 @@
 
 - q8 vs ref: identical for all 32 tokens (q8 also picks 716 at the 15th token, margin 0.25). Run started ~19:45; a second start at 20:24 reused it.
 
+## tall (114 prompt tokens, grid [1, 24, 16])
+
+- greedy 32 tokens: IDENTICAL
+- hf : 'This image features a bold, geometric composition centered around a large, solid **orange triangle** with a thin black outline. The triangle is oriented with its base horizontal'
+- ref: 'This image features a bold, geometric composition centered around a large, solid **orange triangle** with a thin black outline. The triangle is oriented with its base horizontal'
+- q8 : 'This image features a bold, geometric composition centered around a large, solid **orange triangle** with a thin black outline. The triangle is oriented with its base horizontal' (same as hf for the first 32 tokens)
+- smallest top1-top2 logit margin: hf 0.00, ref 0.00
+- seconds: prefill 182, per token 64.5 (disk offload, --max-cpu 2GiB)
+
