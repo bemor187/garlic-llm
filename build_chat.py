@@ -2,6 +2,8 @@
 
 Run: python build_chat.py           -> build/chat/IV0000-PSAI00001_00-PS4LOCALAICHAT01.pkg ("DarkGarlic LLM", Qwen3.5-9B)
      python build_chat.py --4b      -> "DarkGarlic LLM 4B" (PSAI00002), a second app that installs next to the first
+     --vision                       -> 9B only: compiled with -DGARLIC_VISION (image rows + M-RoPE in the engine, and the
+                                       /data/garlic_vistest.bin start-up test, HANDOFF.md M4); no encoder yet
      --upload                       -> also copies the package to the console (/data/pkg/), see PS4_IP in build.py
      --full                         -> the all-in-one package, with the weights inside: models/<file> goes to
                                        /app0/models, where the app looks first (chat/engine.c weights_locate)
@@ -51,6 +53,8 @@ def compile_all():
     jobs = []
     for src in SOURCES:
         model = ["-DGARLIC_4B"] if "--4b" in sys.argv else []
+        if "--vision" in sys.argv:
+            model.append("-DGARLIC_VISION")   # chat/engine.c stops with #error together with GARLIC_4B
         jobs.append((src, objdir / (src.stem + ".o"), [*b.CFLAGS, *MP_FLAGS[:2], *model], True))
     for src in MP_SOURCES:
         obj = objdir / ("mp_" + src.parent.name + "_" + src.stem + ".o")

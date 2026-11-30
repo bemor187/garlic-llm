@@ -984,6 +984,10 @@ static void kv_split_test(void) {
     if (eng.ctx_limit >= 16384) kv_case(2);
 }
 
+#ifdef GARLIC_VISION
+#include "vision_test.inc"
+#endif
+
 
 static void finish_turn(int ended_by_model) {
     ts_stop();   // (the main loop draws again, and may change the messages)
@@ -1995,6 +1999,9 @@ int main(void) {
     else say("spec: no MTP head (mtp.idx, the q4s model or a kernel missing)");
 #endif
     kv_split_test();
+#ifdef GARLIC_VISION
+    vision_test();
+#endif
     tts_boot();
     size_t flex1 = 0;
     ((int32_t(*)(size_t*))sceKernelAvailableFlexibleMemorySize)(&flex1);
