@@ -156,10 +156,11 @@ def main():
     (ROOT / "chat" / "assets" / "logo.bin").write_bytes(head + recs + data)
     sce = ROOT / "chat" / "sce_sys"
     sce.mkdir(exist_ok=True)
+    # (optimize: both go into the package's body, which must stay small; see build_chat.py, BODY_NOTE)
     ic = icon()
-    ic.save(sce / "icon0.png")
+    ic.save(sce / "icon0.png", optimize=True)
     bg = background()
-    bg.save(sce / "pic1.png")
+    bg.save(sce / "pic1.png", optimize=True)
     hero().save(ROOT / "docs" / "chat.png")
     prev = Image.new("RGB", (512 + 20 + 960, 540), (20, 20, 20))
     prev.paste(ic, (0, 14))
