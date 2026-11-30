@@ -42,3 +42,14 @@
 - smallest top1-top2 logit margin: hf 0.25, ref 0.25
 - seconds: prefill 297, per token 63.4 (disk offload, --max-cpu 2GiB)
 
+## sign (198 prompt tokens, grid [1, 20, 36])
+
+- greedy 32 tokens: DIFFER from token 14
+- hf : 'This is a simple, stylized illustration of a **road sign** displaying the text **“PS4”**.\n\n### Key elements:\n- **Background**: A'
+- ref: 'This is a simple, stylized illustration of a **road sign** set against a solid **light green background**.\n\nThe sign itself is rectangular with a **'
+- q8 : 'This is a simple, stylized illustration of a **road sign** set against a solid **light green background**.\n\nThe sign itself is rectangular with a **' (same as hf for the first 14 tokens)
+- smallest top1-top2 logit margin: hf 0.00, ref 0.12
+- seconds: prefill 252, per token 64.5 (disk offload, --max-cpu 2GiB)
+
+- q8 vs ref: identical for all 32 tokens (q8 also picks 716 at the 15th token, margin 0.25). Run started ~19:45; a second start at 20:24 reused it.
+
