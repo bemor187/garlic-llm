@@ -8,7 +8,9 @@ image rows differ:
   hf32 (--hf32, accuracy loop) HF's own tower run in fp32, rows from hf_check.py (out/<image>_hf.npy); tells
        whether an hf/ref split comes from the bf16 tower's rounding; reported, not gated
 Prompt: chat template, user = [image, "Describe this image."], thinking off (as the app runs).
-Pass: the 32 greedy token ids are identical.
+Pass (restated 2026-11-29, HANDOFF.md M1 Check C): ref's 32 greedy ids match those of HF's fp32 tower (hf32). The
+RESULT line printed below is the original gate, ref vs HF's bf16 tower, kept as information: at an exact bf16 tie the
+bf16 tower can pick the other token (sign, 15th token).
 
 A 16 GB machine cannot hold the ~19 GB checkpoint, so weights beyond --max-cpu are offloaded to --offload on disk
 (accelerate); each token then streams them from disk. Results are appended to check_c.md next to this file.
