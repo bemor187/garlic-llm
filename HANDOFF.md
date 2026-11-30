@@ -8,9 +8,12 @@ Goal: let the PS4 app and the OpenAI-compatible API accept an image and have the
 
 ## Status
 
-- **Vision does not work today.** No encoder code in `chat/`, `shaders/` or `pc/`.
-- Converters (`pc/local_qwen35_9b.py`, `pc/modal_qwen35_9b.py`, `pc/convert_9b_q4s.py`) read only `model.language_model.*`; `model.visual.*` is dropped.
-- `chat/api_proto.c` (message content parser, ~line 389) keeps only `text` parts. `image_url` parts are **silently ignored**: the model answers without the image and the client gets no error.
+Updated 2026-11-29 (late), branch `wip/vision`:
+- **Vision does not work on a console yet.** There is no GPU encoder (`shaders/vision.cl`, M5).
+- PC side done: `pc/vision_ref.py` (NumPy reference encoder, matches HF to ~1e-4) and `pc/convert_vision.py` (q8i `qwen3.5-9b-vis.bin`, 470 MiB). M1 Checks A/B/C and M2 (numeric + captions) pass.
+- Engine side (M4, under `-DGARLIC_VISION`): image rows injection + M-RoPE, the `vision_test()` start-up hook in `main.c`, `build_chat.py --vision`. Host checks pass; **console checks not run** (scripted in `tests/vision/console_m4.py`, planned 2026-11-30).
+- API (M3): on `wip/vision`, `image_url` parts get clear 400 errors (`vision_not_built` while there is no encoder). The **shipped 1.20** still silently ignores them.
+- The text converters (`pc/local_qwen35_9b.py`, `pc/modal_qwen35_9b.py`, `pc/convert_9b_q4s.py`) still read only `model.language_model.*`; the vision tower goes through `pc/convert_vision.py`.
 
 ## Model facts (from the checkpoint's `config.json`)
 
@@ -122,7 +125,7 @@ All of it is under `-DGARLIC_VISION` (9B only, `#error` with `GARLIC_4B`). Witho
 
 ## Next steps (exact)
 
-M1–M4 host work is done (branch `wip/vision`): M1 Checks A and B, the M2 numeric check, the M3 host tests and the M4 host check all pass. M1 Check C (restated vs the fp32 HF tower) passes on all 3; vs the bf16 tower sign parts at an exact tie (details under M1). M2 q8 captions pass.
+M1–M4 host work is done (branch `wip/vision`): M1 Checks A and B, the M2 numeric check, the M3 host tests and the M4 host check all pass. M1 Check C (restated vs the fp32 HF tower) passes on all 3; vs the bf16 tower sign parts at an exact tie (details under M1). M2 q8 captions pass. M4 console prep done (main.c hook, `--vision` packages built, `tests/vision/console_m4.py`); the console checks themselves are next.
 
 1. **M1 Check C: done, PASS** (restated vs the fp32 HF tower; sign's bf16 split is explained by the `--hf32` run; see M1). The M2 `--q8` caption part is **done** (q8 = ref on all 3 images; see M2).
    Memory, for any rerun: at model setup (before `Loading weights`) python briefly takes ~6 GB RAM (free RAM fell to 0.5 GB once), then private bytes spike to 10–14 GB once or twice per token. Close other heavy apps (LM Studio with a model loaded took free RAM to 0.37 GB during the q8 tall run). Start each run once: a second start reuses the saved `out/<image>_c_<tag>_32.json` and overwrites the log.
