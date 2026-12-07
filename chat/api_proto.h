@@ -99,15 +99,22 @@ void api_free_tool_calls(ApiToolCall* calls, int n);
 void api_json_models(Sb* out, const char* model, long long created, int context_length);
 // That model alone (GET /v1/models/<id>).
 void api_json_model(Sb* out, const char* model, long long created, int context_length);
+// The package with both models: the one loaded (with its context window) and the other one, each with "loaded"
+// (true or false). A request for the other one restarts the app with it (api.c).
+void api_json_models_two(Sb* out, const char* loaded, long long created, int context_length, const char* other);
+// One of them alone: context_length only for the loaded one (0: not written).
+void api_json_model_two(Sb* out, const char* model, long long created, int context_length, int loaded);
 // The JSON of GET /health: {"status":"ok","busy":..,"waiting":..}. busy: a request sent now would wait (the model is
 // answering one, or the console is using it); waiting: requests in line besides the one being answered.
 void api_json_health(Sb* out, int busy, int waiting);
 // A complete chat.completion (non-streaming). The reasoning (rlen > 0) goes in message.reasoning_content, and its
 // tokens, which completion_tokens includes, in usage.completion_tokens_details.reasoning_tokens. With tool calls
 // (n_calls > 0) the message carries tool_calls, and its content is null when there is no text besides them.
+// The tokens reused from a saved prefix (also included in prompt_tokens) go in usage.prompt_tokens_details.cached_tokens.
 void api_json_completion(Sb* out, const char* id, const char* model, long long created, const char* reasoning,
                          size_t rlen, const char* text, size_t tlen, const ApiToolCall* calls, int n_calls,
-                         const char* finish, int prompt_tokens, int completion_tokens, int reasoning_tokens);
+                         const char* finish, int prompt_tokens, int cached_tokens, int completion_tokens,
+                         int reasoning_tokens);
 // One chat.completion.chunk (streaming). role != NULL: the first chunk, with the role. A piece of the reasoning goes
 // in delta.reasoning_content, a piece of the answer in delta.content; either may be empty.
 void api_json_chunk(Sb* out, const char* id, const char* model, long long created, const char* role,
@@ -118,7 +125,7 @@ void api_json_chunk_tool(Sb* out, const char* id, const char* model, long long c
 // The last chunk of a stream that asked for stream_options.include_usage: no choices, the usage of the whole reply
 // (the same numbers as a whole reply's usage).
 void api_json_chunk_usage(Sb* out, const char* id, const char* model, long long created, int prompt_tokens,
-                          int completion_tokens, int reasoning_tokens);
+                          int cached_tokens, int completion_tokens, int reasoning_tokens);
 // The error object: {"error": {"message", "type", "code"}}.
 void api_json_error(Sb* out, const char* message, const char* type, const char* code);
 
@@ -127,7 +134,11 @@ void api_json_error(Sb* out, const char* message, const char* type, const char* 
 // small, up to API_MAX_VALUES (4 MiB): an agent's request (a long conversation, many tools with their JSON schemas)
 // has thousands of values. The pool is freed once the request has been read (the server's memory is tight).
 #define API_MAX_NODES 4096
+#ifdef GARLIC_LEAN   // (2 MiB at most: a request that fits the 27B's context has far fewer values)
+#define API_MAX_VALUES 32768
+#else
 #define API_MAX_VALUES 65536
+#endif
 typedef struct {
     int root;                   // root node (in the pool the caller gives)
     int messages;               // the messages array node (-1 if missing)
@@ -147,7 +158,12 @@ typedef struct {
     // Reasoning asked for by the request: 1 or 0 from chat_template_kwargs.enable_thinking, enable_thinking, think
     // or reasoning_effort ("none" and "minimal" mean 0); -1 if none of them (the console's own setting decides).
     int think;
+    char model[64];             // the request's "model" (cut to 63 bytes), "" if it has none
 } ChatRequest;
+
+// Whether a request's "model" names a model: its id, in any case, or any text that holds the model's tag ("27b") in
+// any case. An empty one names none.
+int api_model_names(const char* asked, const char* id, const char* tag);
 
 // Reads a chat.completions body. Returns 0 if valid (fills req; messages are pool nodes, each an object with role
 // and content), or -1 with the reason in err (a fixed string, for the 400 answer); -2 if the body has more JSON values

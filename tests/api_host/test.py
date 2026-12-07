@@ -245,17 +245,25 @@ def test_plain():
 
 
 def test_stream():
-    _, whole = chat({"messages": USER_HI})
-    status, headers, events, first, total = stream({"messages": USER_HI, "stream": True,
+    text = "stream usage test"
+    messages = [{"role": "user", "content": text}]
+    _, whole = chat({"messages": messages})
+    status, headers, events, first, total = stream({"messages": messages, "stream": True,
                                                    "stream_options": {"include_usage": True}})
     a = assemble(events)
     check(status == 200 and headers.get("content-type") == "text/event-stream", "stream: event stream")
     check(a["role"] == "assistant" and events[0]["choices"][0]["delta"] == {"role": "assistant"}, "stream: role first")
-    check(a["content"] == "Hello! You said: hi" and a["finish"] == "stop" and a["done"], "stream: text, stop, [DONE]")
+    check(a["content"] == "Hello! You said: " + text and a["finish"] == "stop" and a["done"], "stream: text, stop, [DONE]")
     check(a["order"][-2:] == ["finish", "usage"] and events[-1] == "[DONE]", "stream: usage last, before [DONE]")
     last = events[-2]
-    check(last.get("choices") == [] and a["usage"] == whole["usage"], "stream: the usage chunk has no choices")
-    _, _, events, _, _ = stream({"messages": USER_HI, "stream": True})
+    check(last.get("choices") == [], "stream: the usage chunk has no choices")
+    cold, warm = whole["usage"], a["usage"] or {}
+    check(cold["prompt_tokens_details"]["cached_tokens"] == 0, "plain: a cold prompt has no cached tokens")
+    check(0 < warm.get("prompt_tokens_details", {}).get("cached_tokens", 0) <= cold["prompt_tokens"],
+          "stream: the repeated prompt reused cached tokens")
+    check({k: v for k, v in warm.items() if k != "prompt_tokens_details"} ==
+          {k: v for k, v in cold.items() if k != "prompt_tokens_details"}, "stream: the same totals as the whole reply")
+    _, _, events, _, _ = stream({"messages": messages, "stream": True})
     check(assemble(events)["usage"] is None, "stream: no usage unless asked for")
     check(len({e["id"] for e in events if e != "[DONE]"}) == 1, "stream: one id for every chunk")
 
@@ -403,7 +411,8 @@ def test_agent_request():
 
 def test_limits():
     # tools and messages that do not fit: the numbers, without the words that make some clients drop their tools
-    big = agent_tools(60)
+    # (170 schemas of ~415 tokens: more than the 64K a prompt of the 9B may have)
+    big = agent_tools(170)
     for t in big:
         t["function"]["description"] = "A long description of what this does. " * 40
     status, r = chat({"messages": USER_HI, "tools": big})
@@ -411,7 +420,7 @@ def test_limits():
     check(status == 400 and r["error"]["code"] == "context_length_exceeded", "too long with tools: 400")
     check(msg.startswith("This model's maximum context length is 16384 tokens. However, your messages take more than"),
           "too long: as OpenAI words it: " + msg)
-    check("60 schemas sent with the request take" in msg and not has_word(msg, "tool", "function"),
+    check("170 schemas sent with the request take" in msg and not has_word(msg, "tool", "function"),
           "too long: the tools' share, not called tools")
     long_history = [{"role": "user", "content": "word " * 9000}, {"role": "assistant", "content": "ok"},
                     {"role": "user", "content": "more " * 1000}]
@@ -599,11 +608,33 @@ def test_curl():
           "curl: a 900 KB body is read and refused as too long (%.2f s)" % (time.time() - t0))
 
 
-def main():
-    exe = sys.argv[1] if len(sys.argv) > 1 else os.path.join("build", "api_server.exe")
-    os.makedirs("build", exist_ok=True)
+def test_dual():
+    """The 9B of the package with both models (server --dual): both listed; a request for the 27B restarts the app."""
+    status, _, raw = call("GET", "/v1/models")
+    data = json.loads(raw).get("data", [])
+    check(status == 200 and [m.get("id") for m in data] == ["Qwen3.5-9B", "Ternary Bonsai 2.5 27B"],
+          "dual: both models listed, the loaded one first")
+    check(len(data) == 2 and data[0].get("loaded") is True and data[0].get("context_length", 0) > 0 and
+          data[1].get("loaded") is False and "context_length" not in data[1], "dual: which one is loaded")
+    hi = {"messages": [{"role": "user", "content": "Hello"}], "max_tokens": 64}
+    status, r = chat(dict(hi, model="Qwen3.5-9B"))
+    check(status == 200 and r["choices"][0]["message"]["content"] == "Hello! You said: Hello", "dual: the 9B answers")
+    status, r = chat(dict(hi, model="gpt-4o"))
+    check(status == 200, "dual: another name is answered by the model loaded")
+    status, headers, raw = call("POST", "/v1/chat/completions", dict(hi, model="garlic-27b"))
+    err = json.loads(raw).get("error", {})
+    check(status == 503 and headers.get("retry-after") == "90" and err.get("code") == "model_loading" and
+          "Ternary Bonsai 2.5 27B" in err.get("message", ""), "dual: a request for the 27B: 503, Retry-After 90")
+    status, headers, raw = call("POST", "/v1/chat/completions", dict(hi, model="Qwen3.5-9B"))
+    check(status == 503 and json.loads(raw).get("error", {}).get("code") == "model_loading",
+          "dual: after it, the requests are refused until the app restarts")
+    check("the app would restart" in log_text(), "dual: the switch is logged")
+
+
+def run_server(exe, extra, tests):
     log = open(LOG, "w")
-    server = subprocess.Popen([exe, "--key", KEY, "--delay", str(DELAY_MS)], stdout=log, stderr=subprocess.STDOUT)
+    server = subprocess.Popen([exe, "--key", KEY, "--delay", str(DELAY_MS), *extra], stdout=log,
+                              stderr=subprocess.STDOUT)
     try:
         for _ in range(100):
             try:
@@ -611,9 +642,6 @@ def main():
                 break
             except OSError:
                 time.sleep(0.05)
-        tests = [test_endpoints, test_key, test_cors, test_plain, test_stream, test_tools, test_tool_choice,
-                 test_agent_request, test_limits, test_think, test_long_default, test_busy, test_queue_full,
-                 test_disconnect, test_curl]
         for t in tests:
             before = fails
             t0 = time.time()
@@ -626,6 +654,15 @@ def main():
         server.kill()
         server.wait()
         log.close()
+
+
+def main():
+    exe = sys.argv[1] if len(sys.argv) > 1 else os.path.join("build", "api_server.exe")
+    os.makedirs("build", exist_ok=True)
+    run_server(exe, [], [test_endpoints, test_key, test_cors, test_plain, test_stream, test_tools, test_tool_choice,
+                         test_agent_request, test_limits, test_think, test_long_default, test_busy, test_queue_full,
+                         test_disconnect, test_curl])
+    run_server(exe, ["--dual"], [test_dual])
     print("%d checks, %d failed" % (checks, fails))
     return 1 if fails else 0
 
