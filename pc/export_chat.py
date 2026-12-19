@@ -35,19 +35,41 @@ TEXT_RANGES = [(32, 127), (160, 0x250), (0x400, 0x460), (0x2010, 0x2028)]   # La
 VAR_JP, VAR_TC, UI_VAR = 0x200000, 0x400000, 0x800000   # see chat/ui.c
 
 
-def export_kernels(shader="qwen3"):
+def export_kernels(shader="qwen3", sched=None):
+    """sched: {kernel: LLVM machine scheduler} for kernels built with another one (the whole file again with
+    -mllvm -misched=...): their code takes the place of the default build's (the rest of it zeros), or goes after
+    everything else when it does not fit there; every other kernel stays where and as it was."""
     src, obj = SHADERS / f"{shader}.cl", SHADERS / f"{shader}.o"
     subprocess.run(CLANG + ["-c", str(src), "-o", str(obj)], check=True)
     syms, sections = elf_symbols(obj.read_bytes())
-    text = sections[".text"]
+    text = bytearray(sections[".text"])
+    starts = sorted(syms[s[:-3]][1] for s in syms if s.endswith(".kd")) + [len(text)]
+    other = {}   # kernel -> (where its code starts, its descriptor) from the other scheduler's build
+    for s in sorted(set((sched or {}).values())):
+        subprocess.run(CLANG + ["-mllvm", f"-misched={s}", "-c", str(src), "-o", str(obj)], check=True)
+        syms2, sections2 = elf_symbols(obj.read_bytes())
+        for name in (n for n, v in sched.items() if v == s):
+            _, value, size = syms2[name]
+            sec, kd, _ = syms2[name + ".kd"]
+            code, at = sections2[".text"][value: value + size], syms[name][1]
+            room = starts[starts.index(at) + 1] - at
+            if size <= room:
+                text[at: at + room] = code + bytes(room - size)
+            else:
+                text += bytes(-len(text) % 256)
+                at = len(text)
+                text += code
+            other[name] = (at, sections2[sec][kd: kd + 64])
+    text = bytes(text)
     recs = []
     for sym, (sec, value, _size) in sorted(syms.items()):
         if sym.endswith(".kd"):
             name = sym[:-3]
-            entry = syms[name][1]
+            entry, kd = other.get(name) or (syms[name][1], sections[sec][value: value + 64])
             assert entry % 256 == 0, name
-            k = Kernel(name, entry, sections[sec][value: value + 64])
+            k = Kernel(name, entry, kd)
             recs.append(struct.pack("<32sIIIII", name.encode(), entry, k.rsrc1, k.rsrc2, k.user_sgprs, k.kernarg_sgpr))
+    assert len(other) == len(sched or {}), "a kernel to build with another scheduler is not in the file"
     data = struct.pack("<4sII", b"PKRN", len(recs), len(text)) + b"".join(recs) + text
     (OUT / "kernels.bin").write_bytes(data)
     print(f"kernels.bin: {len(recs)} kernels from {shader}.cl, {len(text)} bytes of code")

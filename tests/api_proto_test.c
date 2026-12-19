@@ -1,6 +1,7 @@
 // Host tests for chat/api_proto.c (the OpenAI-compatible API's protocol part).
 // Build and run: gcc -std=c99 -Wall -Wextra -g -fsanitize=address,undefined -I chat tests/api_proto_test.c chat/api_proto.c -o build/api_proto_test && build/api_proto_test
 // (on Windows: zig cc instead of gcc, -fsanitize=undefined only)
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -455,6 +456,132 @@ static void test_two_models(void) {
     free(pool);
 }
 
+// logprobs and top_logprobs in a request: read, and refused when out of their range
+static void test_logprobs_fields(void) {
+    static const struct {
+        const char* extra;
+        int ok, logprobs, top;
+        const char* err;
+    } cases[] = {
+        {"", 1, 0, 0, NULL},
+        {",\"logprobs\":true", 1, 1, 0, NULL},
+        {",\"logprobs\":false", 1, 0, 0, NULL},
+        {",\"logprobs\":null", 1, 0, 0, NULL},
+        {",\"logprobs\":true,\"top_logprobs\":5", 1, 1, 5, NULL},
+        {",\"logprobs\":true,\"top_logprobs\":20", 1, 1, 20, NULL},
+        {",\"logprobs\":true,\"top_logprobs\":0", 1, 1, 0, NULL},
+        {",\"logprobs\":false,\"top_logprobs\":0", 1, 0, 0, NULL},
+        {",\"logprobs\":true,\"top_logprobs\":null", 1, 1, 0, NULL},
+        {",\"logprobs\":1", 0, 0, 0, "'logprobs' must be true or false."},
+        {",\"logprobs\":\"yes\"", 0, 0, 0, "'logprobs' must be true or false."},
+        {",\"logprobs\":true,\"top_logprobs\":21", 0, 0, 0, "'top_logprobs' must be an integer from 0 to 20."},
+        {",\"logprobs\":true,\"top_logprobs\":-1", 0, 0, 0, "'top_logprobs' must be an integer from 0 to 20."},
+        {",\"logprobs\":true,\"top_logprobs\":2.5", 0, 0, 0, "'top_logprobs' must be an integer from 0 to 20."},
+        {",\"logprobs\":true,\"top_logprobs\":\"3\"", 0, 0, 0, "'top_logprobs' must be an integer from 0 to 20."},
+        {",\"top_logprobs\":3", 0, 0, 0, "'top_logprobs' needs 'logprobs': true."},
+        {",\"logprobs\":false,\"top_logprobs\":3", 0, 0, 0, "'top_logprobs' needs 'logprobs': true."},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char body[300];
+        snprintf(body, sizeof(body), "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]%s}", cases[i].extra);
+        ChatRequest cr;
+        const char* err = NULL;
+        JNode* pool = api_chat_parse_pool(body, strlen(body), &cr, &err);
+        if (cases[i].ok) {
+            CHECK(pool != NULL);
+            CHECK(pool && cr.logprobs == cases[i].logprobs && cr.top_logprobs == cases[i].top);
+        } else {
+            CHECK(pool == NULL);
+            CHECK(err && !strcmp(err, cases[i].err));
+            if (!err || strcmp(err, cases[i].err)) printf("  case %u: %s\n", (unsigned)i, err ? err : "(none)");
+        }
+        free(pool);
+    }
+}
+
+// The logprobs writers: an entry, a whole reply and a chunk with them (valid JSON, the fields where clients look)
+static void test_logprobs_writers(void) {
+    static const uint8_t hola[] = {'H', 'o', 'l', 'a'}, lead[] = {0xC3}, quote[] = {'"', '\\'};
+    ApiLpToken tk = {hola, 4, -0.25f};
+    ApiLpToken alt[3] = {{hola, 4, -0.25f}, {lead, 1, -2.5f}, {quote, 2, -30.0f}};
+    Sb e;
+    sb_init(&e);
+    api_json_logprob(&e, &tk, alt, 3);
+    CHECK(e.p && !strcmp(e.p, "{\"token\":\"Hola\",\"logprob\":-0.25,\"bytes\":[72,111,108,97],\"top_logprobs\":["
+                              "{\"token\":\"Hola\",\"logprob\":-0.25,\"bytes\":[72,111,108,97]},"
+                              "{\"token\":\"bytes:\\\\xc3\",\"logprob\":-2.5,\"bytes\":[195]},"
+                              "{\"token\":\"\\\"\\\\\",\"logprob\":-30,\"bytes\":[34,92]}]}"));
+    int root;
+    JNode* pool = e.p ? json_parse_grow(e.p, e.n, 64, &root) : NULL;
+    CHECK(pool && root >= 0);
+    if (pool) {
+        int top = json_get(pool, root, "top_logprobs");
+        CHECK(top >= 0 && pool[top].type == J_ARR && pool[top].count == 3);
+        int t1 = top >= 0 ? pool[pool[top].first].next : -1;
+        Sb s;
+        sb_init(&s);
+        if (t1 >= 0) json_str_sb(pool, json_get(pool, t1, "token"), &s);
+        CHECK(s.p && !strcmp(s.p, "bytes:\\xc3"));   // (one backslash once decoded)
+        sb_free(&s);
+    }
+    free(pool);
+    // no alternatives: an empty top_logprobs; a number that is not one: still valid JSON
+    Sb z;
+    sb_init(&z);
+    ApiLpToken bad = {hola, 1, -HUGE_VALF};
+    api_json_logprob(&z, &bad, NULL, 0);
+    CHECK(z.p && !strcmp(z.p, "{\"token\":\"H\",\"logprob\":-9999.0,\"bytes\":[72],\"top_logprobs\":[]}"));
+    sb_free(&z);
+
+    // a whole reply: logprobs between the message and finish_reason; null; none when not asked for
+    Sb c;
+    for (int mode = 0; mode <= 2; mode++) {
+        sb_init(&c);
+        api_json_completion_lp(&c, "chatcmpl-1", "m", 1, "", 0, "Hola", 4, NULL, 0, "stop", 5, 0, 1, 0, mode, e.p,
+                               e.n);
+        pool = c.p ? json_parse_grow(c.p, c.n, 64, &root) : NULL;
+        CHECK(pool && root >= 0);
+        if (pool) {
+            int ch = json_get(pool, root, "choices");
+            int c0 = ch >= 0 ? pool[ch].first : -1;
+            int lp = c0 >= 0 ? json_get(pool, c0, "logprobs") : -2;
+            if (mode == 0) CHECK(lp == -1);
+            if (mode == 2) CHECK(lp >= 0 && pool[lp].type == J_NULL);
+            if (mode == 1) {
+                int content = lp >= 0 ? json_get(pool, lp, "content") : -1;
+                CHECK(content >= 0 && pool[content].type == J_ARR && pool[content].count == 1);
+            }
+            CHECK(c0 >= 0 && json_get(pool, c0, "finish_reason") >= 0 && json_get(pool, c0, "message") >= 0);
+        }
+        free(pool);
+        sb_free(&c);
+    }
+    // nothing to list (an answer of no tokens): an empty content
+    sb_init(&c);
+    api_json_completion_lp(&c, "chatcmpl-1", "m", 1, "", 0, "", 0, NULL, 0, "stop", 5, 0, 0, 0, 1, NULL, 0);
+    CHECK(c.p && strstr(c.p, "\"logprobs\":{\"content\":[]},\"finish_reason\"") != NULL);
+    sb_free(&c);
+    // a chunk: logprobs after the delta when given; none without
+    sb_init(&c);
+    api_json_chunk_lp(&c, "chatcmpl-1", "m", 1, NULL, "", 0, "Hola", 4, NULL, e.p, e.n);
+    pool = c.p ? json_parse_grow(c.p, c.n, 64, &root) : NULL;
+    CHECK(pool && root >= 0);
+    if (pool) {
+        int ch = json_get(pool, root, "choices");
+        int c0 = ch >= 0 ? pool[ch].first : -1;
+        int lp = c0 >= 0 ? json_get(pool, c0, "logprobs") : -1;
+        int content = lp >= 0 ? json_get(pool, lp, "content") : -1;
+        CHECK(content >= 0 && pool[content].count == 1 && json_get(pool, c0, "delta") >= 0);
+    }
+    free(pool);
+    sb_free(&c);
+    sb_init(&c);
+    api_json_chunk(&c, "chatcmpl-1", "m", 1, NULL, "", 0, "Hola", 4, NULL);
+    CHECK(c.p && !strstr(c.p, "logprobs"));
+    sb_free(&c);
+    sb_free(&e);
+}
+
 int main(void) {
     test_http();
     test_json();
@@ -467,6 +594,8 @@ int main(void) {
     test_think_text();
     test_writers();
     test_two_models();
+    test_logprobs_fields();
+    test_logprobs_writers();
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

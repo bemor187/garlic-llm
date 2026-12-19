@@ -35,6 +35,15 @@ static const GpuKernel* kernel_opt(Engine* e, const char* name) {
 // Kernel tmv_<code>_n<tokens>_<variant>[_s8 | _s4]; waves a group and rows a lane are in the variant's name
 // (w<waves>_r<rows>), chosen by kernels-27b's timings on the console.
 #define T27_TL4_VARIANT "w8_r1"
+// The prompt's batches by masked sums of absolute differences (shaders/tern.h TERN_MSAD; on by default on a base PS4,
+// /data/garlic_msad.txt = 0 turns it off; off by default on a PS4 Pro, where it has not run yet, and
+// /data/garlic_msad.txt = 1234 turns it on): T tokens a pass, WAVES a group; its split parts go to ypm27, ROWS rows of
+// the widest split output
+#define T27_MSAD "tmv_t13_m16_w4_s4"
+#define T27_MSAD_T 16
+#define T27_MSAD_WAVES 4
+#define T27_MSAD_ROWS 64
+#define T27_MSAD_SPLITS 0x1Eu   // (bit s = split s: 1 to 4, whose parts for 16 tokens fit those rows)
 static const char* const t27_tl4_code[5] = {"t7", "t13", "cb6", "t13", "t13"};
 static const char* const t27_tl4_sc[5] = {"", "", "", "_s8", "_s4"};
 
@@ -66,6 +75,40 @@ static int t27_kv_bits(const char* s, size_t n, uint32_t* kb, uint32_t* vb) {
     if (!((k == 4 && v == 4) || (k == 3 && v == 3) || (k == 2 && v == 3))) return 0;
     *kb = k, *vb = v;
     return 1;
+}
+
+// The splits whose prompt products take TERN_MSAD (bit s of the result = split s). No file (s NULL): all it takes
+// (T27_MSAD_SPLITS), or none on a PS4 Pro (pro: the system opened the program in Neo mode, engine.h neo_hw), where
+// it has not run yet. A file with the splits as digits 1-8 ("1", "1,2 4", ...; spaces, tabs, commas and line ends
+// between them): only those, on either console. Anything else in it ("0", "off", an empty file, a byte order mark,
+// ...): none, so today's 6 and 4 token kernels run everywhere, bit for bit.
+static uint32_t t27_msad_splits(const char* s, size_t n, int pro) {
+    if (!s) return pro ? 0 : T27_MSAD_SPLITS;
+    uint32_t m = 0;
+    for (size_t i = 0; i < n; i++)
+        if (s[i] >= '1' && s[i] <= '8') m |= 1u << (s[i] - '0');
+        else if (s[i] != '\n' && s[i] != '\r' && s[i] != ' ' && s[i] != '\t' && s[i] != ',') return 0;
+    return m;
+}
+
+// What /data/garlic_msad.txt says, for the log: its first bytes in quotes, the ones that are not printable as \xHH,
+// "..." when more did not fit; "" without the file.
+static void t27_msad_said(char* d, size_t dn, const char* s, size_t n) {
+    d[0] = 0;
+    if (!s || dn < 8) return;
+    size_t o = 0;
+    d[o++] = '"';
+    for (size_t i = 0; i < n; i++) {   // (o + 5 <= dn after every step: room for "...", the quote and the end)
+        unsigned char c = (unsigned char)s[i];
+        int plain = c >= 32 && c < 127 && c != '"' && c != '\\';
+        if (o + (plain ? 1 : 4) + 5 > dn) {
+            memcpy(d + o, "...", 3), o += 3;
+            break;
+        }
+        if (plain) d[o++] = (char)c;
+        else o += (size_t)snprintf(d + o, dn - o, "\\x%02X", c);
+    }
+    d[o++] = '"', d[o] = 0;
 }
 
 // ---- the sliding window (pc/convert_27b.py --window) -------------------------------------------------------------
@@ -222,6 +265,10 @@ static int t27_kernels(Engine* e) {
             // (the prompt's batches, 6 and 4 tokens a dispatch: with the _x ones, which take what is left over)
             const GpuKernel* m6 = all && !e->tl4m_off ? kernel(e, "tmv_t13_n6_w16_r1_c2_s4") : NULL;
             const GpuKernel* m4 = m6 ? kernel(e, "tmv_t13_n4_w8_r1_c1_s4") : NULL;
+            // (and by masked sums of absolute differences, 16 tokens a pass, unless /data/garlic_msad.txt says 0)
+            e->k_tl4ms = m4 && e->tl4ms_splits ? kernel(e, T27_MSAD) : NULL;
+            e->k_xu = e->k_tl4ms ? kernel(e, "tern_xu") : NULL;
+            if (!e->k_xu) e->k_tl4ms = NULL;   // (whether it runs: t27_msad_alloc, once the model is placed)
             e->error[0] = 0;
             for (int i = 0; i < 3; i++) e->k_tl4x[i] = all ? k[i] : NULL;
             e->k_tl4pg[0] = all ? k[3] : NULL, e->k_tl4pg[1] = all ? k[4] : NULL;
@@ -299,6 +346,83 @@ static uint32_t t27_take(uint32_t m, uint32_t g) {
     return m == 4 || m >= 6 ? 4 : 3;
 }
 
+// The prompt's first m tokens by TERN_MSAD (where tl4ms_splits has this split, 0 otherwise): m the most
+// whole passes of T27_MSAD_T within the `paired` tokens (those the 6 / 4 token kernels take) that leave none or two or
+// more of them, so the lone token stays alone and every token keeps the bits it has without it (the same split, the
+// same sums in the same order: pc/tern_msad.py). tern_xu relays q8 / qdx for it; split parts go to ypm27, so a dispatch
+// takes as many passes as its rows hold. Returns m.
+static uint32_t t27_msad(Engine* e, const Tensor* t, uint64_t w, uint32_t paired, uint32_t R, uint32_t all_tiles,
+                         uint32_t split, uint32_t acc, uint32_t ldy, uint64_t srow, uint64_t Y) {
+    const uint32_t T = T27_MSAD_T;
+    if (!e->k_tl4ms || !(e->tl4ms_splits >> split & 1) || !e->xu27 || !e->ypm27) return 0;
+    uint32_t m = paired / T * T;
+    if (m && paired - m == 1) m -= T;
+    uint32_t K = t->cols, nb = K / 128, ntiles = (R + 63) / 64;
+    uint32_t most = split > 1 ? T27_MSAD_ROWS / (split * T) : m / T;   // (passes a dispatch)
+    if (!m || !most) return 0;
+    dispatch(e, e->k_xu, args(e, "ppppuuu", e->q8, e->qdx, e->xu27, e->dxu27, K, m, T), (m * (K / 4 + nb) + 255) / 256,
+             256);
+    for (uint32_t t0 = 0, ntg; t0 < m; t0 += ntg * T) {
+        ntg = (m - t0) / T < most ? (m - t0) / T : most;
+        uint64_t y = Y + (uint64_t)t0 * ldy * 4;
+        dispatch(e, e->k_tl4ms,
+                 args(e, "ppppppuuuuuupu", w, w + t->scales, e->tl4_pat, e->xu27 + (uint64_t)t0 * K,
+                      e->dxu27 + (uint64_t)t0 * nb * 4, split > 1 ? e->ypm27 : y, K, R, all_tiles, split, ldy, acc, srow,
+                      ntg),
+                 32 * ((ntiles + 31) / 32) * ntg * split / T27_MSAD_WAVES, 64 * T27_MSAD_WAVES);
+        if (split > 1)
+            dispatch(e, e->k_tsum, args(e, "ppuuuuu", e->ypm27, y, R, ntg * T, split, ldy, acc),
+                     (ntg * T * R + 255) / 256, 256);
+    }
+    return m;
+}
+
+// TERN_MSAD's buffers: the activations tern_xu relays (as q8 / qdx, rows of the widest input for the prompt's batch)
+// and the split parts (T27_MSAD_ROWS rows of the widest split output, as yp27). Decided last in engine_init, once the
+// model, the context, the MTP head and the state copy have their room, and taken from the top of the engine's block
+// (mem_size shrinks by them), so they never take anyone's room and what comes after the model (the dictation's memory,
+// engine_asr27.inc, after the MTP head's) still starts at e->next. Only with 1 MiB left besides them, as the MTP head
+// leaves it; else xu27 / ypm27 stay 0 and every product runs on the 6 and 4 token kernels (t27_msad). One line in the
+// log either way: what was chosen and why.
+static void t27_msad_alloc(Engine* e) {
+    e->xu27 = e->dxu27 = e->ypm27 = 0, e->mem_msad = 0;
+    if (!e->t27) return;
+    uint32_t sp = e->tl4ms_splits & T27_MSAD_SPLITS, mc = 0, ld = 0, nr = e->pf ? e->pf_rows : 1;
+    for (uint32_t i = 0; i < e->n_tensors; i++) {   // (the same widths as engine.c's q8 / yp27)
+        const Tensor* t = &e->t[i];
+        if ((t->fmt == 9 || (t->fmt >= 16 && t->fmt <= 20)) && t->cols > mc) mc = t->cols;
+        uint32_t r = t->rows + (e->gdn_n > 10 ? 2 * e->n_vh : 0);
+        if (t->fmt >= 16 && t->fmt <= 20 && t->rows < 36 * 64 * 8 && r > ld) ld = r;
+    }
+    uint64_t xu = ((uint64_t)nr * mc + 255) & ~255ull, dxu = ((uint64_t)nr * mc / 128 * 4 + 255) & ~255ull;
+    uint64_t need = xu + dxu + (((uint64_t)T27_MSAD_ROWS * ld * 4 + 255) & ~255ull);
+    uint64_t lo = (e->next + 255) & ~255ull, left = e->mem_size > lo ? e->mem_size - lo : 0;
+    const char* why = !sp && !e->tl4ms_said[0] && e->neo_hw
+                    ? "PS4 Pro, where it has not run yet; /data/garlic_msad.txt = 1234 turns it on"
+                    : !sp ? "/data/garlic_msad.txt names no split 1-4" : !e->k_tl4ms
+                    ? "its kernels, or the 6 and 4 token ones, not in use" : !e->pf ? "no prompt batches" : NULL;
+    if (why) {
+        say("27B: the prompt's products by msad: off (%s)%s%s", why, e->tl4ms_said[0] ? "; the file says " : "",
+            e->tl4ms_said);
+        return;
+    }
+    if (left < need + (1u << 20)) {
+        say("27B: the prompt's products by msad: off (no room: %u KiB for it and 1 MiB to keep, %u KiB left after the "
+            "model)", (unsigned)(need >> 10), (unsigned)(left >> 10));
+        return;
+    }
+    uint64_t top = (e->mem_size - need) & ~255ull, at = (uint64_t)(uintptr_t)e->mem + top;
+    e->mem_msad = e->mem_size - top, e->mem_size = top;
+    e->xu27 = at, e->dxu27 = at + xu, e->ypm27 = at + xu + dxu;
+    char list[16] = "";
+    for (uint32_t s = 1, n = 0; s <= 4; s++)
+        if (sp >> s & 1) n += (uint32_t)snprintf(list + n, sizeof(list) - n, n ? ", %u" : "%u", s);
+    int said = e->tl4ms_said[0] != 0;
+    say("27B: the prompt's products by msad, 16 tokens a pass, where the split is %s%s%s%s; %u KiB from the top of GPU "
+        "memory, %u MiB left after the model", list, said ? " (/data/garlic_msad.txt says " : "", e->tl4ms_said,
+        said ? ")" : "", (unsigned)(e->mem_msad >> 10), (unsigned)((top - lo) >> 20));
+}
+
 // The tl4 layout (fmt 16..20): had_q8 turns the n rows of X into int8 per 128 columns, rotation and signs included
 // (mode 0: no norm, no permutation), then tmv for up to 3 tokens a dispatch (the prompt: 6 or 4, see below), rows ldy
 // floats apart; split products write their parts to yp27 (same row pitch) and tern_sum adds them into Y. The last
@@ -340,7 +464,8 @@ static void t27_tl4r(Engine* e, uint32_t idx, uint64_t X, uint64_t Y, uint32_t n
     uint32_t g = 0, nt;
     if (!f32 && t->fmt == 20 && e->k_tl4x[0] && e->k_tl4m[0] && n >= 4) g = split <= 2 ? 6 : split <= 6 ? 4 : 0;
     uint32_t paired = g ? n - (n % 3 == 1) : 0;
-    for (uint32_t t0 = 0; t0 < n; t0 += nt) {
+    uint32_t t1 = g ? t27_msad(e, t, w, paired, R, all_tiles, split, acc, ldy, srow, Y) : 0;   // (0: off)
+    for (uint32_t t0 = t1; t0 < n; t0 += nt) {
         uint32_t waves = e->tl4_waves;
         nt = t0 < paired ? t27_take(paired - t0, g) : n - t0 < 3 ? n - t0 : 3;
         uint64_t y = Y + (uint64_t)t0 * ldy * 4;

@@ -1084,6 +1084,150 @@ void tern_sum(global const float* restrict yp, global float* restrict y, uint ro
     *d = acc ? *d + s : s;
 }
 
+// ---- 4b. t13 x int8 by masked sums of absolute differences (TERN_MSAD; the prompt's batches) ---------------------
+// v_msad_u8 d, x, w, a: d = a + sum over the 4 bytes k with w_k != 0 of |x_k - w_k| (bytes of w that are 0 are left
+// out). With the activation as u = x8 + 128 (1..255) and a weight byte +1 -> 1, -1 -> 255, 0 -> 0: |u - 1| = x + 127,
+// |u - 255| = 127 - x, so over a block  sum msad = sum w x + 127 nnz,  and 127 nnz = the same sums of u = 128 (the word
+// 0x80808080). Exact integers (at most 128 x 254 a block), so a block's integer is the tables' and the sums in float
+// (T_ACC, same order, same split parts) give the same bits as TERN_MVN / TERN_MVSX for the same split.
+// No table per token: the code -> 4 weight bytes table (82 words: entry 81 = entry 0) is built once a group, and each
+// pass of T tokens pays the decoding once and then 2 v_msad_u8 per 8 weights and token.
+// The activations are the same for every lane of a wave: they come in scalar registers. For that, every lane of a wave
+// must be at the same group of 4 columns at the same time, but the t13 stream is skewed per lane (position s of lane
+// l' = l & 31 holds group (s + l') & 31, pack_tl4): so a wave takes rows that share l' = rho: row rho and 32 + rho of
+// 32 tiles (lane l: tile 32 tg' + (l & 31), row (l >> 5) * 32 + rho of it), and position s is group (s + rho) & 31
+// for all its lanes, its code stored minus [s + rho >= 32] (the table's row 81 covers e = 0, as in the lookups).
+// Waves: W = group * WAVES + w -> rho = W % 32, then the tile group, the token group, the split part (the same
+// partition of pairs of blocks as TERN_MVN). Grid: 32 x ceil(tiles of rows / 32) x ntg x split waves / WAVES groups.
+// xu, dxu: the activations relaid by TERN_XU for ntg groups of T tokens (token tg T + t):
+//   xu[((tg xw + q) T + t] = x8 word q of that token ^ 0x80808080 (xw = K / 4), dxu[(tg nb + b) T + t] = its dx.
+// y: token tg T + t at y + tok * ypitch (split parts: y + (part * ntg T + tok) * ypitch, for tern_sum with nt = ntg T).
+// Arguments as TERN_MVN's with xu / dxu for x8 / dx, and ntg last. Scales: SC 4 or 16.
+#ifdef __AMDGCN__
+static inline uint t_msad(uint x, uint w, uint a) { return __builtin_amdgcn_msad_u8(x, w, a); }
+// a * 4 + s in one op (s a scalar register; LLVM otherwise shifts and adds)
+static inline uint t_mad4s(uint a, uint s) {
+    uint d;
+    __asm__("v_mad_u32_u24 %0, %1, 4, %2" : "=v"(d) : "v"(a), "s"(s));
+    return d;
+}
+#define TM_OPAQUE(x) __asm__("" : "+s"(x))   // (a scalar the compiler must not hoist what it derives from)
+#else
+static inline uint t_msad(uint x, uint w, uint a) {
+    for (uint k = 0; k < 32; k += 8) {
+        uint p = (x >> k) & 255u, q = (w >> k) & 255u;
+        a += q ? (p > q ? p - q : q - p) : 0u;
+    }
+    return a;
+}
+static inline uint t_mad4s(uint a, uint s) { return a * 4u + s; }
+#define TM_OPAQUE(x) ((void)(x))
+#endif
+
+#define TM_LDS(addr) (*(local const uint*)((local const uchar*)tabw + (addr)))
+
+// one block: the 16 code pairs of the pair of blocks' words D from bit FB, block BLK, H = which of the pair
+#define TM_BLOCK(T, SC, D, FB, BLK, H)                                                                              \
+    {                                                                                                               \
+        uint a_[T];                                                                                                 \
+        uint nz = 0u;                                                                                               \
+        global const uint* xb = xu + ((ulong)tg * xw + (BLK) * 32u) * (T);                                          \
+        _Pragma("unroll") for (uint t = 0; t < (T); t++) a_[t] = 0u;                                                \
+        _Pragma("unroll") for (uint p = 0; p < 16; p++) {                                                           \
+            uint cq = T_FIELD(D, (FB) + 13 * p, 13);                                                                \
+            uint e1 = (cq * 6473u) >> 19;                                                                           \
+            uint r0 = rr + 2 * p, r1 = rr + 2 * p + 1;       /* (uniform) group + 32 x wrap of the two positions */ \
+            uint ad1 = t_mad4s(e1, (r1 >> 5) * 4u);                                                                 \
+            uint ad0 = (uint)t_mad24i((int)e1, -324, (int)t_mad4s(cq, (r0 >> 5) * 4u));                             \
+            uint w0 = TM_LDS(ad0), w1 = TM_LDS(ad1);                                                                \
+            nz = t_msad(0x80808080u, w0, nz);                                                                       \
+            nz = t_msad(0x80808080u, w1, nz);                                                                       \
+            global const uint* x0 = xb + (r0 & 31u) * (T);                                                          \
+            global const uint* x1 = xb + (r1 & 31u) * (T);                                                          \
+            _Pragma("unroll") for (uint t = 0; t < (T); t++) {                                                      \
+                a_[t] = t_msad(x0[t], w0, a_[t]);                                                                   \
+                a_[t] = t_msad(x1[t], w1, a_[t]);                                                                   \
+            }                                                                                                       \
+        }                                                                                                           \
+        float sj = (SC) == 4 ? srw * mtab[(snib >> (4 * (H))) & 15] : scl[H];                                       \
+        T_FIX(sj);                                                                                                  \
+        global const float* dp = dxu + ((ulong)tg * nb + (BLK)) * (T);                                              \
+        _Pragma("unroll") for (uint t = 0; t < (T); t++) T_ACC(yacc[t], (int)a_[t] - (int)nz, sj, dp[t])          \
+    }
+
+#define TERN_MSAD(NAME, T, WAVES, SC)                                                                               \
+    kernel __attribute__((reqd_work_group_size(64 * (WAVES), 1, 1) T_KATTR))                                        \
+    void NAME(global const uint* restrict codes, global const ushort* restrict sc, global const int* restrict pat,  \
+              global const uint* restrict xu, global const float* restrict dxu, global float* restrict y,           \
+              uint K, uint rows, uint ntiles, uint split, uint ypitch, uint acc,                                    \
+              global const float* restrict srow, uint ntg) {                                                        \
+        local uint tabw[82];                                                                                        \
+        local float mtab[16];                                                                                       \
+        uint l = T_LID & 63;                                                                                        \
+        uint W = T_UNIFORM(T_GID * (WAVES) + (T_LID >> 6));                                                         \
+        uint gt = (rows + 63) >> 6, ngt = (gt + 31) >> 5;                                                           \
+        uint rho = W & 31u, wr = W >> 5;                                                                            \
+        uint tgp = wr % ngt, tg = (wr / ngt) % ntg, part = wr / ngt / ntg;                                          \
+        uint nb = K >> 7, nch = nb >> 1, xw = K >> 2;                                                               \
+        uint c0 = part * nch / split, c1 = (part + 1) * nch / split;                                                \
+        uint tile = tgp * 32 + (l & 31), lr = (l >> 5) * 32 + rho;                                                  \
+        bool live = tile < gt && tile < ntiles;                                                                     \
+        uint tcl = live ? tile : (gt < ntiles ? gt : ntiles) - 1;   /* (loads without a branch) */                  \
+        uint row = tile * 64 + lr;                                                                                  \
+        float srw = ((SC) != 16 && live && row < rows) ? srow[row] : 0.0f;                                          \
+        float yacc[T];                                                                                              \
+        _Pragma("unroll") for (uint t = 0; t < (T); t++) yacc[t] = 0.0f;                                            \
+        for (uint e = T_LID; e < 82; e += 64 * (WAVES)) {   /* +1 -> 1, -1 -> 255, 0 -> 0 */                      \
+            uint ee = e == 81 ? 0 : e;                                                                              \
+            tabw[e] = ((uint)pat[4 * ee] & 255u) | (((uint)pat[4 * ee + 1] & 255u) << 8) |                          \
+                      (((uint)pat[4 * ee + 2] & 255u) << 16) | (((uint)pat[4 * ee + 3] & 255u) << 24);              \
+        }                                                                                                           \
+        if ((SC) == 4 && T_LID < 16) mtab[T_LID] = srow[ntiles * 64 + T_LID];                                       \
+        T_BARRIER();                                                                                                \
+        for (uint u = c0; u < c1; u++) {                                                                            \
+            uint rr = rho;   /* (the positions' terms in scalar registers, worked out again each chunk: 32 kept */  \
+            TM_OPAQUE(rr);   /* across the loop take the registers the activations need) */                         \
+            ulong tu = (ulong)tcl * nch + u;                                                                        \
+            global const uint* cp = codes + tu * 64 * 13;                                                           \
+            t_uint4 q0 = ((global const t_uint4*)cp)[lr], q1 = ((global const t_uint4*)(cp + 256))[lr];             \
+            t_uint4 q2 = ((global const t_uint4*)(cp + 512))[lr];                                                   \
+            uint d[13] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w, q2.x, q2.y, q2.z, q2.w, cp[768 + lr]};    \
+            uint snib = 0;                                                                                          \
+            float scl[2] = {0.0f, 0.0f};                                                                            \
+            if ((SC) == 4) {                                                                                        \
+                snib = ((global const uchar*)sc)[tu * 64 + lr];                                                     \
+            } else {                                                                                                \
+                scl[0] = t_h2f(sc + (2 * tu) * 64 + lr);                                                            \
+                scl[1] = t_h2f(sc + (2 * tu + 1) * 64 + lr);                                                        \
+            }                                                                                                       \
+            TM_BLOCK(T, SC, d, 0, 2 * u, 0)                                                                         \
+            TM_BLOCK(T, SC, d, 208, 2 * u + 1, 1)                                                                   \
+        }                                                                                                           \
+        if (!live || row >= rows) return;                                                                           \
+        uint nt_ = ntg * (T);                                                                                       \
+        _Pragma("unroll") for (uint t = 0; t < (T); t++) {                                                          \
+            uint tok = tg * (T) + t;                                                                                \
+            global float* yp = y + ((ulong)(split > 1 ? part * nt_ + tok : tok)) * ypitch + row;                    \
+            *yp = (split == 1 && acc) ? *yp + yacc[t] : yacc[t];                                                    \
+        }                                                                                                           \
+    }
+
+// The activations for TERN_MSAD: x8 (had_q8's, token k at x8 + k * K / 4 words) and dx (token k at dx + k * K / 128)
+// of nt = ntg x T tokens -> xu / dxu as above. One thread a word: groups = ceil(nt * (K / 4 + K / 128) / 256).
+#define TERN_XU(NAME)                                                                                               \
+    kernel __attribute__((reqd_work_group_size(256, 1, 1)))                                                         \
+    void NAME(global const uint* restrict x8, global const float* restrict dx, global uint* restrict xu,           \
+              global float* restrict dxu, uint K, uint nt, uint T) {                                                \
+        uint i = T_GID * 256 + T_LID, xw = K >> 2, nb = K >> 7;                                                     \
+        if (i < nt * xw) {                       /* i = the output's index: (tg xw + q) T + t */                    \
+            uint t = i % T, q = (i / T) % xw, tg = i / T / xw;                                                      \
+            xu[i] = x8[(ulong)(tg * T + t) * xw + q] ^ 0x80808080u;                                                 \
+        } else if (i < nt * (xw + nb)) {                                                                            \
+            uint j = i - nt * xw, t = j % T, b = (j / T) % nb, tg = j / T / nb;                                     \
+            dxu[j] = dx[(ulong)(tg * T + t) * nb + b];                                                              \
+        }                                                                                                           \
+    }
+
 // ---- 5. a coarse lm_head: 1-bit rows, the best K candidates ---------------------------------------------------------
 // The vocabulary's rare rows can stay in GPU memory in a coarse form: one bit per weight (+1 / -1) over the first D
 // columns of the rotated input (the Hadamard rotation spreads the energy evenly, so any D columns act as a random

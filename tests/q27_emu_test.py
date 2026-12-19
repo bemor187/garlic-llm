@@ -27,6 +27,7 @@ except ImportError:
     print("gcn_emu.py not found (GARLIC_TERN): skipped")
     sys.exit(0)
 import convert_27b as cv  # noqa: E402
+import export_kernels_27b  # noqa: E402  (SCHED: the kernels the app builds with another LLVM scheduler)
 import tern  # noqa: E402
 from gpu import CLANG  # noqa: E402
 
@@ -51,10 +52,15 @@ with tempfile.TemporaryDirectory() as td:
     s_file = Path(td) / "q27.s"
     subprocess.run(CLANG + ["-S", str(ROOT / "shaders" / "q27.cl"), "-o", str(s_file)], check=True)
     ASM = s_file.read_text()
+    OWN = {}   # kernel -> the assembly it has in kernels.bin, where that is another scheduler's build
+    for k_name, k_sched in export_kernels_27b.SCHED.items():
+        subprocess.run(CLANG + ["-mllvm", f"-misched={k_sched}", "-S", str(ROOT / "shaders" / "q27.cl"), "-o",
+                                str(s_file)], check=True)
+        OWN[k_name] = s_file.read_text()
 
 
 def run(name, spec, args, groups, threads, mem):
-    emu.run(emu.parse_kernel(ASM, name), mem, groups, threads, emu.pack_args(spec, *args))
+    emu.run(emu.parse_kernel(OWN.get(name, ASM), name), mem, groups, threads, emu.pack_args(spec, *args))
 
 
 def put(mem, arr):
@@ -109,7 +115,7 @@ ok(close(mem.read(aY, N_ * LDY).reshape(N_, LDY)[:, :R_], X @ (q.astype(np.float
 
 
 def hash32(x):
-    x = np.uint64(x) & 0xFFFFFFFF
+    x = int(x) & 0xFFFFFFFF   # (Python ints: numpy 1.26 refuses np.uint64 & int; the same values)
     x ^= x >> 16
     x = (x * 0x7feb352d) & 0xFFFFFFFF
     x ^= x >> 15
@@ -384,9 +390,47 @@ for t_name, t_nt, t_waves, t_float, t_splits in (("tmv_t13_n1_w8_r1_pg_s4", 1, 8
         ok(np.array_equal(part[:, :, :TR].view(np.uint32), whole[:, :, :TR].view(np.uint32)) and
            np.all(part[:, :, TR:] == SENT) and np.all(whole != SENT),
            f"{what}: the whole product's bits, nothing written past them")
+    if t_name in OWN:   # as kernels.bin has it (another scheduler) against the default build: the same bits
+        own = [tmv(TM, t_tiles, s) for s in (1, 2)]
+        own_asm = OWN.pop(t_name)
+        dflt = [tmv(TM, t_tiles, s) for s in (1, 2)]
+        OWN[t_name] = own_asm
+        ok(all(np.array_equal(a.view(np.uint32), b.view(np.uint32)) for a, b in zip(own, dflt)),
+           f"{t_name} by {export_kernels_27b.SCHED[t_name]} (kernels.bin's): the default build's bits, split 1 and 2")
     old = tmv(TR, (TR + 63) // 64, 1)
     err = np.abs(old[0, :, :TR] - t_ref[:, :TR]).max() / np.abs(t_ref).max()
     ok(err > 1e-2, f"{t_name} told the tiles of {TR} rows: other values (rel {err:.1e}), the case tells them apart")
+
+# ---- the prompt's batches by msad (a test: /data/garlic_msad.txt): tern_xu, then tmv_t13_m16_w4_s4 for 16 tokens, the
+# same bits as tmv_t13_n4_w8_r1_c1_s4 4 at a time with the same split, the first TR rows or all of them --------------------
+if "tmv_t13_m16_w4_s4" in ASM:
+    m_x8 = rng.integers(-127, 128, (16, TK)).astype(np.int8)
+    m_dx = (np.abs(rng.standard_normal((16, t_nb))) * 0.05 + 1e-3).astype(np.float32)
+    mem = emu.Memory(32 << 20)
+    a_codes, a_sc = put(mem, tern.pack_tl4(t_codes, 81, 13, skew=True)), put(mem, t_scb)
+    a_pat, a_srow = put(mem, t_pats.astype(np.int32)), put(mem, t_srow)
+    a_x8, a_dx = put(mem, tern.pack_x8(m_x8)), put(mem, m_dx)
+    a_xu, a_dxu = put(mem, np.zeros(16 * TK // 4, np.uint32)), put(mem, np.zeros(16 * t_nb, np.float32))
+    run("tern_xu", "ppppuuu", [a_x8, a_dx, a_xu, a_dxu, TK, 16, 16], (16 * (TK // 4 + t_nb) + 255) // 256, 256, mem)
+    for m_split in (1, 2):
+        def m16(rows):
+            a_y = put(mem, np.full(m_split * 16 * TM, SENT, np.float32))
+            run("tmv_t13_m16_w4_s4", "ppppppuuuuuupu", [a_codes, a_sc, a_pat, a_xu, a_dxu, a_y, TK, rows, t_tiles, m_split,
+                                                        TM, 0, a_srow, 1], 32 * m_split // 4, 256, mem)
+            return mem.read(a_y, m_split * 16 * TM).reshape(m_split, 16, TM).copy()
+
+        ref = np.zeros((m_split, 16, TM), np.float32)
+        for t0 in range(0, 16, 4):
+            a_y = put(mem, np.full(m_split * 4 * TM, SENT, np.float32))
+            run("tmv_t13_n4_w8_r1_c1_s4", "ppppppuuuuuup", [a_codes, a_sc, a_pat, a_x8 + t0 * TK, a_dx + t0 * t_nb * 4, a_y,
+                                                            TK, TM, t_tiles, m_split, TM, 0, a_srow],
+                (t_tiles * 64 + 511) // 512 * m_split, 512, mem)
+            ref[:, t0:t0 + 4] = mem.read(a_y, m_split * 4 * TM).reshape(m_split, 4, TM)
+        whole, part = m16(TM), m16(TR)
+        ok(np.array_equal(whole.view(np.uint32), ref.view(np.uint32)) and
+           np.array_equal(part[:, :, :TR].view(np.uint32), ref[:, :, :TR].view(np.uint32)) and np.all(part[:, :, TR:] == SENT),
+           f"tern_xu + tmv_t13_m16_w4_s4, 16 tokens, split {m_split}: the bits of n4_w8_r1_c1 4 at a time, all rows and the "
+           f"first {TR} (nothing written past them)")
 
 print(f"{checks} checks, {fails} failed")
 sys.exit(1 if fails else 0)

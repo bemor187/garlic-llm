@@ -505,6 +505,160 @@ int main(int argc, char** argv) {
             CHECK(!strcmp(seq3, "33333333332"));
             g.tl4m_off = 0;
             CHECK(t27_kernels(&g) == 0 && g.k_tl4m[0] && g.k_tl4m[1]);
+            CHECK(!g.k_tl4ms);   // (tl4ms_splits 0, as /data/garlic_msad.txt = 0 gives: off)
+            // TERN_MSAD, 16 tokens a pass, for the splits tl4ms_splits names (1-4 without /data/garlic_msad.txt; a
+            // list of splits in it only those, anything else none); the tokens the 6 / 4 kernels would take (the lone
+            // token still alone), never leaving one of them alone; tern_xu first; split parts in ypm27 (64 rows: 64 /
+            // split / 16 passes a dispatch), then tern_sum; the rest as before
+            CHECK(t27_msad_splits(NULL, 0, 0) == 0x1E && t27_msad_splits("1", 1, 0) == 2 && t27_msad_splits("124\r\n", 5, 0) == 0x16 &&
+                  t27_msad_splits("1, 2\t4\n", 7, 0) == 0x16 && t27_msad_splits("0", 1, 0) == 0 &&
+                  t27_msad_splits("0\r\n", 3, 0) == 0 && t27_msad_splits("0\t", 2, 0) == 0 && t27_msad_splits("", 0, 0) == 0 &&
+                  t27_msad_splits("\xEF\xBB\xBF" "0", 4, 0) == 0 && t27_msad_splits("\xEF\xBB\xBF" "1", 4, 0) == 0 &&
+                  t27_msad_splits("off", 3, 0) == 0 && t27_msad_splits("no", 2, 0) == 0 && t27_msad_splits("OFF\n", 4, 0) == 0 &&
+                  t27_msad_splits("1x", 2, 0) == 0 && t27_msad_splits("10", 2, 0) == 0 && t27_msad_splits("-1", 2, 0) == 0);
+            // a PS4 Pro (Neo mode): none without the file, where it has not run yet; the file's splits as on a base PS4
+            CHECK(t27_msad_splits(NULL, 0, 1) == 0 && t27_msad_splits("1234", 4, 1) == 0x1E &&
+                  t27_msad_splits("1", 1, 1) == 2 && t27_msad_splits("0", 1, 1) == 0);
+            {   // what the log shows of the file
+                char said[32];
+                t27_msad_said(said, sizeof(said), NULL, 0);
+                int sok = !strcmp(said, "");
+                t27_msad_said(said, sizeof(said), "", 0);
+                sok &= !strcmp(said, "\"\"");
+                t27_msad_said(said, sizeof(said), "0\t", 2);
+                sok &= !strcmp(said, "\"0\\x09\"");
+                t27_msad_said(said, sizeof(said), "\xEF\xBB\xBF" "0\r\n", 6);
+                sok &= !strcmp(said, "\"\\xEF\\xBB\\xBF0\\x0D\\x0A\"");
+                t27_msad_said(said, sizeof(said), "off", 3);
+                sok &= !strcmp(said, "\"off\"");
+                t27_msad_said(said, sizeof(said), "a\"b\\c", 5);
+                sok &= !strcmp(said, "\"a\\x22b\\x5Cc\"");
+                t27_msad_said(said, sizeof(said), "123456789012345678901234567890", 30);
+                sok &= !strcmp(said, "\"12345678901234567890123456...\"");
+                t27_msad_said(said, sizeof(said), "\x01\x02\x03\x04\x05\x06\x07\x08", 8);
+                sok &= strlen(said) < sizeof(said) && !strcmp(said + strlen(said) - 4, "...\"");
+                if (!sok) printf("msad file in the log: wrong (%s)\n", said);
+                CHECK(sok);
+            }
+            g.tl4ms_splits = 0x16, g.xu27 = 0x9000000, g.dxu27 = 0xA000000, g.ypm27 = 0xB000000;
+            CHECK(t27_kernels(&g) == 0 && g.k_tl4ms && g.k_xu);
+            static const struct {
+                uint32_t rows, cols, n;
+                const char* seq;   // M = a TERN_MSAD dispatch, then tokens a dispatch
+            } mt[] = {{34816, 5120, 32, "M"}, {34816, 5120, 19, "M21"}, {16512, 5120, 33, "M6632"},
+                      {5120, 17408, 32, "MM"}, {5120, 6144, 64, "MMM44431"}, {34816, 5120, 15, "663"},
+                      {107712, 5120, 64, "M6631"}, {14336, 5120, 18, "M2"}};
+            int mok = 1;
+            for (int s = 0; s < (int)(sizeof(mt) / sizeof(mt[0])); s++) {
+                uint32_t R = mt[s].rows, Kc = mt[s].cols, ntl = (R + 63) / 64, split = t27_split((ntl * 64 + 511) / 512);
+                tt[4].rows = R, tt[4].cols = Kc, g.sign_w[0] = Kc;
+                ndisp = 0;
+                t27_tl4(&g, 4, X, Y, mt[s].n, 0, R);
+                char seq[40] = "";
+                uint32_t t0 = 0, xu = 0;
+                int ok = 1;
+                for (int d = 1; d < ndisp; d++) {
+                    size_t L = strlen(seq);
+                    if (!strcmp(dlog[d].k, "tern_xu")) {
+                        xu++;
+                        ok &= dlog[d].v[0] == g.q8 && dlog[d].v[1] == g.qdx && dlog[d].v[2] == g.xu27 &&
+                              dlog[d].v[4] == Kc && dlog[d].v[6] == 16 && t0 == 0;
+                    } else if (!strcmp(dlog[d].k, "tmv_t13_m16_w4_s4")) {
+                        uint32_t ntg = (uint32_t)dlog[d].v[13];
+                        seq[L] = 'M', seq[L + 1] = 0;
+                        ok &= xu == 1 && dlog[d].v[3] == g.xu27 + (uint64_t)t0 * Kc &&
+                              dlog[d].v[4] == g.dxu27 + (uint64_t)t0 * (Kc / 128) * 4 && dlog[d].v[9] == split &&
+                              dlog[d].v[5] == (split > 1 ? g.ypm27 : Y + (uint64_t)t0 * R * 4) && dlog[d].v[8] == ntl &&
+                              dlog[d].groups == 32 * ((ntl + 31) / 32) * ntg * split / 4 && split * ntg * 16 <= 64;
+                        if (split > 1)
+                            ok &= d + 1 < ndisp && !strcmp(dlog[d + 1].k, "tern_sum") && dlog[d + 1].v[0] == g.ypm27 &&
+                                  dlog[d + 1].v[1] == Y + (uint64_t)t0 * R * 4 && dlog[d + 1].v[3] == ntg * 16 &&
+                                  dlog[d + 1].v[4] == split;
+                        t0 += ntg * 16;
+                    } else if (!strncmp(dlog[d].k, "tmv_", 4)) {
+                        uint32_t nt = (uint32_t)(dlog[d].k[9] - '0');
+                        seq[L] = dlog[d].k[9], seq[L + 1] = 0;
+                        ok &= dlog[d].v[3] == g.q8 + (uint64_t)t0 * Kc;
+                        t0 += nt;
+                    }
+                }
+                ok &= t0 == mt[s].n && !strcmp(seq, mt[s].seq);
+                if (!ok) printf("msad %ux%u, %u tokens: %s (want %s)\n", R, Kc, mt[s].n, seq, mt[s].seq);
+                mok &= ok;
+            }
+            CHECK(mok);
+            // a split it does not name, or ypm27 missing: as before
+            g.tl4ms_splits = 0x2;
+            tt[4].rows = 5120, tt[4].cols = 17408, g.sign_w[0] = 17408;
+            ndisp = 0;
+            t27_tl4(&g, 4, X, Y, 32, 0, 5120);
+            int none = 1;
+            for (int d = 0; d < ndisp; d++) none &= strcmp(dlog[d].k, "tern_xu") && strcmp(dlog[d].k, "tmv_t13_m16_w4_s4");
+            g.tl4ms_splits = 0x16, g.ypm27 = 0;
+            tt[4].rows = 34816, tt[4].cols = 5120, g.sign_w[0] = 5120;
+            ndisp = 0;
+            t27_tl4(&g, 4, X, Y, 32, 0, 34816);
+            for (int d = 0; d < ndisp; d++) none &= strcmp(dlog[d].k, "tern_xu") && strcmp(dlog[d].k, "tmv_t13_m16_w4_s4");
+            CHECK(none);
+            {   // t27_msad_alloc, last in engine_init: its buffers from the top of the engine's block (mem_size shrinks,
+                // e->next stays), only with 1 MiB left besides them; else 0, the block untouched, the products as
+                // before. The 27B's widest input (down, 17408) and widest split output (DeltaNet in + alpha | beta)
+                static Engine a;
+                static Tensor ta[3];
+                static const struct {
+                    uint32_t rows;     // the prompt's batch (32: a base PS4, 64: a Pro)
+                    uint64_t size, next;   // the engine's block, what the model and the rest took (bytes)
+                    int on;
+                } am[] = {{32, 5038ull << 20, (5008ull << 20) + 123, 1},   // (the whole model at 32K: 29 MiB left)
+                          {32, 5022ull << 20, 5006ull << 20, 1},           // (the dual package: 15 MiB)
+                          {64, 5166ull << 20, 5022ull << 20, 1},           // (a Pro: 143 MiB)
+                          {32, 5070ull << 20, (5068ull << 20) + 900000, 0},   // (the core at 16K: 1.1 MiB)
+                          {32, 5038ull << 20, (5038ull << 20) - 4826112 - (1u << 20), 1},   // (exactly 1 MiB left)
+                          {32, 5038ull << 20, (5038ull << 20) - 4826112 - (1u << 20) + 1, 0}};
+                int aok = 1;
+                for (int s = 0; s < (int)(sizeof(am) / sizeof(am[0])); s++) {
+                    memset(&a, 0, sizeof(a));
+                    ta[0].fmt = ta[1].fmt = ta[2].fmt = 20;
+                    ta[0].rows = 34816, ta[0].cols = 5120, ta[1].rows = 16512, ta[1].cols = 5120;
+                    ta[2].rows = 5120, ta[2].cols = 17408;
+                    a.t27 = 1, a.t = ta, a.n_tensors = 3, a.gdn_n = 11, a.n_vh = 48, a.pf = 1, a.pf_rows = am[s].rows;
+                    a.tl4ms_splits = 0x16, a.k_tl4ms = g.k_tl4ms;
+                    a.mem = (uint8_t*)(uintptr_t)(1ull << 40), a.mem_size = am[s].size, a.next = am[s].next;
+                    uint64_t xu = (uint64_t)am[s].rows * 17408, dxu = xu / 32, need = xu + dxu + 64ull * 16608 * 4;
+                    t27_msad_alloc(&a);
+                    uint64_t base = (uint64_t)1 << 40;
+                    int ok = a.next == am[s].next && a.mem_size + a.mem_msad == am[s].size;   // (the block's total)
+                    if (am[s].on)
+                        ok &= a.mem_msad == need && a.xu27 == base + a.mem_size && a.dxu27 == a.xu27 + xu &&
+                              a.ypm27 == a.dxu27 + dxu && a.ypm27 + 64ull * 16608 * 4 == base + am[s].size &&
+                              a.mem_size - ((a.next + 255) & ~255ull) >= (1u << 20);
+                    else
+                        ok &= !a.mem_msad && !a.xu27 && !a.dxu27 && !a.ypm27;
+                    if (!ok) printf("msad buffers, case %d: wrong\n", s);
+                    aok &= ok;
+                }
+                CHECK(aok);
+                // nothing to choose: splits off, no kernels, not the 27B; the block untouched
+                a.mem_size = 5038ull << 20, a.next = 4000ull << 20, a.xu27 = 1, a.mem_msad = 7;
+                a.tl4ms_splits = 0;
+                t27_msad_alloc(&a);
+                CHECK(a.mem_size == 5038ull << 20 && !a.xu27 && !a.ypm27 && !a.mem_msad);
+                a.tl4ms_splits = 0x20;   // (split 5 only: none it takes)
+                t27_msad_alloc(&a);
+                CHECK(a.mem_size == 5038ull << 20 && !a.xu27 && !a.ypm27);
+                a.tl4ms_splits = 0x16, a.k_tl4ms = NULL;
+                t27_msad_alloc(&a);
+                CHECK(a.mem_size == 5038ull << 20 && !a.xu27 && !a.ypm27);
+                a.k_tl4ms = g.k_tl4ms, a.t27 = 0;
+                t27_msad_alloc(&a);
+                CHECK(a.mem_size == 5038ull << 20 && !a.xu27 && !a.ypm27);
+                printf("msad buffers: from the top of the block only with 1 MiB left besides them, %d cases\n",
+                       (int)(sizeof(am) / sizeof(am[0])));
+            }
+            g.tl4ms_splits = 0, g.xu27 = g.dxu27 = 0;
+            CHECK(t27_kernels(&g) == 0 && !g.k_tl4ms);
+            printf("the prompt's batches by msad (1-4 by default, /data/garlic_msad.txt): %d cases, those named only\n",
+                   (int)(sizeof(mt) / sizeof(mt[0])));
             tt[4].rows = ROWS, tt[4].cols = K, g.sign_w[0] = K;
             printf("tl4 variants: one token _pg (split 1-2) or w4_pg (split 4 and qkv), 2-3 tokens _x, checked\n");
             printf("the prompt's batches: 6 a dispatch (split 1-2) or 4 (split 3-6), the rest 3 / 2, the lone token "

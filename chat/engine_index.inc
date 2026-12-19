@@ -72,6 +72,10 @@ static int load_index(Engine* e, const char* dir) {
         sw = (char*)read_file("/data/garlic_lotes.txt", &fs);   // 0: the prompt's products 3 tokens a dispatch, as before
         e->tl4m_off = sw && fs && sw[0] == '0';
         free(sw);
+        sw = (char*)read_file("/data/garlic_msad.txt", &fs);   // "1", "124", ...: those splits only; else no TERN_MSAD
+        e->tl4ms_splits = t27_msad_splits(sw, sw ? fs : 0, e->neo_hw);   // (no file: all it takes; on a Pro, none)
+        t27_msad_said(e->tl4ms_said, sizeof(e->tl4ms_said), sw, sw ? fs : 0);
+        free(sw);
         sw = (char*)read_file("/data/garlic_kv.txt", &fs);   // 4,4 | 3,3 | 2,3: the cache's bits instead of model.idx's
         uint32_t kb, vb;
         if (sw && t27_kv_bits(sw, fs, &kb, &vb)) {

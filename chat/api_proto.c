@@ -611,6 +611,79 @@ void api_json_completion(Sb* out, const char* id, const char* model, long long c
                          size_t rlen, const char* text, size_t tlen, const ApiToolCall* calls, int n_calls,
                          const char* finish, int prompt_tokens, int cached_tokens, int completion_tokens,
                          int reasoning_tokens) {
+    api_json_completion_lp(out, id, model, created, reasoning, rlen, text, tlen, calls, n_calls, finish, prompt_tokens,
+                           cached_tokens, completion_tokens, reasoning_tokens, 0, NULL, 0);
+}
+
+// ,"logprobs":{"content":[...]} (lp_mode 1) or ,"logprobs":null (2)
+static void write_logprobs(Sb* out, int lp_mode, const char* lp, size_t lp_len) {
+    if (lp_mode == 2) sb_str(out, ",\"logprobs\":null");
+    if (lp_mode != 1) return;
+    sb_str(out, ",\"logprobs\":{\"content\":[");
+    if (lp && lp_len) sb_add(out, lp, lp_len);
+    sb_str(out, "]}");
+}
+
+// Whether p (n bytes) is whole UTF-8 characters
+static int utf8_whole(const uint8_t* p, int n) {
+    for (int i = 0; i < n;) {
+        uint8_t c = p[i];
+        int k = c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 0;
+        if (!k || i + k > n) return 0;
+        for (int j = 1; j < k; j++)
+            if ((p[i + j] & 0xC0) != 0x80) return 0;
+        i += k;
+    }
+    return 1;
+}
+
+// "token":..,"logprob":..,"bytes":[..]
+static void write_lp_token(Sb* out, const ApiLpToken* t) {
+    sb_str(out, "\"token\":");
+    if (utf8_whole(t->bytes, t->nb)) {
+        sb_json_str(out, (const char*)t->bytes, (size_t)(t->nb > 0 ? t->nb : 0));
+    } else {
+        sb_str(out, "\"bytes:");
+        for (int i = 0; i < t->nb; i++) {
+            char h[8];
+            snprintf(h, sizeof(h), "\\\\x%02x", t->bytes[i]);   // (a backslash, escaped for JSON)
+            sb_str(out, h);
+        }
+        sb_str(out, "\"");
+    }
+    sb_str(out, ",\"logprob\":");
+    float v = t->logprob;
+    if (v == v && v > -1e30f) {   // (a number, as JSON writes them; never NaN or infinity)
+        char b[32];
+        snprintf(b, sizeof(b), "%.7g", (double)v);
+        sb_str(out, b);
+    } else {
+        sb_str(out, "-9999.0");   // (never from the engine; a valid number all the same)
+    }
+    sb_str(out, ",\"bytes\":[");
+    for (int i = 0; i < t->nb; i++) {
+        if (i) sb_str(out, ",");
+        sb_int(out, t->bytes[i]);
+    }
+    sb_str(out, "]");
+}
+
+void api_json_logprob(Sb* out, const ApiLpToken* tok, const ApiLpToken* top, int n_top) {
+    sb_str(out, "{");
+    write_lp_token(out, tok);
+    sb_str(out, ",\"top_logprobs\":[");
+    for (int i = 0; i < n_top; i++) {
+        sb_str(out, i ? ",{" : "{");
+        write_lp_token(out, &top[i]);
+        sb_str(out, "}");
+    }
+    sb_str(out, "]}");
+}
+
+void api_json_completion_lp(Sb* out, const char* id, const char* model, long long created, const char* reasoning,
+                            size_t rlen, const char* text, size_t tlen, const ApiToolCall* calls, int n_calls,
+                            const char* finish, int prompt_tokens, int cached_tokens, int completion_tokens,
+                            int reasoning_tokens, int lp_mode, const char* lp, size_t lp_len) {
     sb_str(out, "{\"id\":");
     sb_json_str(out, id, strlen(id));
     sb_str(out, ",\"object\":\"chat.completion\",\"created\":");
@@ -633,7 +706,9 @@ void api_json_completion(Sb* out, const char* id, const char* model, long long c
         }
         sb_add(out, "]", 1);
     }
-    sb_str(out, "},\"finish_reason\":");
+    sb_str(out, "}");
+    write_logprobs(out, lp_mode, lp, lp_len);
+    sb_str(out, ",\"finish_reason\":");
     sb_json_str(out, finish, strlen(finish));
     sb_str(out, "}],");
     write_usage(out, prompt_tokens, cached_tokens, completion_tokens, reasoning_tokens);
@@ -642,6 +717,12 @@ void api_json_completion(Sb* out, const char* id, const char* model, long long c
 
 void api_json_chunk(Sb* out, const char* id, const char* model, long long created, const char* role,
                     const char* reasoning, size_t rlen, const char* text, size_t tlen, const char* finish) {
+    api_json_chunk_lp(out, id, model, created, role, reasoning, rlen, text, tlen, finish, NULL, 0);
+}
+
+void api_json_chunk_lp(Sb* out, const char* id, const char* model, long long created, const char* role,
+                       const char* reasoning, size_t rlen, const char* text, size_t tlen, const char* finish,
+                       const char* lp, size_t lp_len) {
     sb_str(out, "{\"id\":");
     sb_json_str(out, id, strlen(id));
     sb_str(out, ",\"object\":\"chat.completion.chunk\",\"created\":");
@@ -666,7 +747,9 @@ void api_json_chunk(Sb* out, const char* id, const char* model, long long create
         sb_str(out, "\"content\":");
         sb_json_str(out, text, tlen);
     }
-    sb_str(out, "},\"finish_reason\":");
+    sb_str(out, "}");
+    if (lp && lp_len) write_logprobs(out, 1, lp, lp_len);
+    sb_str(out, ",\"finish_reason\":");
     if (finish) sb_json_str(out, finish, strlen(finish));
     else sb_str(out, "null");
     sb_str(out, "}]}");
@@ -871,6 +954,27 @@ int api_chat_parse(const char* body, size_t len, JNode* pool, int max, ChatReque
     if (sd >= 0 && pool[sd].type == J_NUM && pool[sd].num >= 0) {
         req->seed = (unsigned)pool[sd].num;
         req->has_seed = 1;
+    }
+    int lp = json_get(pool, req->root, "logprobs");
+    if (lp >= 0 && pool[lp].type != J_NULL) {
+        if (pool[lp].type != J_BOOL) {
+            *err = "'logprobs' must be true or false.";
+            return -1;
+        }
+        req->logprobs = pool[lp].b;
+    }
+    int tl = json_get(pool, req->root, "top_logprobs");
+    if (tl >= 0 && pool[tl].type != J_NULL) {
+        double v = pool[tl].type == J_NUM ? pool[tl].num : -1;
+        if (v < 0 || v > API_TOP_LOGPROBS || v != (double)(int)v) {
+            *err = "'top_logprobs' must be an integer from 0 to " API_XSTR(API_TOP_LOGPROBS) ".";
+            return -1;
+        }
+        if (v > 0 && !req->logprobs) {
+            *err = "'top_logprobs' needs 'logprobs': true.";
+            return -1;
+        }
+        req->top_logprobs = (int)v;
     }
     // reasoning: the chat template's switch (as clients of other servers send it), then the plainer spellings
     req->think = -1;

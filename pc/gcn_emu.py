@@ -16,6 +16,7 @@ arguments, then the workgroup id; v0 = the thread's id in the group.
     k = parse_kernel(asm_text, "name"); run(k, mem, groups, threads, kernarg_bytes)
 """
 
+import functools
 import re
 import struct
 
@@ -121,6 +122,7 @@ def parse_kernel(asm, name):
     return Kernel(name, insts, labels, meta)
 
 
+@functools.lru_cache(maxsize=None)   # (a pure function of the operand's text: parsed once)
 def reg_range(tok):
     """'v12' -> ('v', 12, 1); 'v[4:7]' -> ('v', 4, 4); 's[2:3]' -> ('s', 2, 2)"""
     m = re.match(r"^([vs])\[(\d+):(\d+)\]$", tok)
@@ -710,6 +712,12 @@ def exec_valu(w, inst, m):
     elif b == "v_bfi_b32":
         s0, s1, s2 = w.vget(a[1]), w.vget(a[2]), w.vget(a[3])
         w.vset(a[0], (s0 & s1) | (~s0 & s2), m)
+    elif b == "v_msad_u8":
+        # src2 + the sum over the 4 bytes of |src0.byte - src1.byte|, leaving out the bytes where src1's is 0
+        p = w.vget(a[1]).astype(np.uint32).view(np.uint8).reshape(64, 4).astype(np.int32)
+        q = w.vget(a[2]).astype(np.uint32).view(np.uint8).reshape(64, 4).astype(np.int32)
+        r = w.vget(a[3]).astype(np.int64) + (np.abs(p - q) * (q != 0)).sum(axis=1)
+        w.vset(a[0], r & M32, m)
     elif b in ("v_bfe_u32", "v_bfe_i32"):
         x = w.vget(a[1]).astype(np.int64)
         off, wid = (w.vget(a[2]) & 31).astype(np.int64), (w.vget(a[3]) & 31).astype(np.int64)

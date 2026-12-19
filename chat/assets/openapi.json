@@ -4,7 +4,7 @@
     "title": "Garlic LLM API",
     "version": "1.21",
     "summary": "OpenAI-compatible chat API for Garlic LLM, running on a PlayStation 4.",
-    "description": "Garlic LLM runs Qwen3.5 on the PS4's own GPU. This API speaks the OpenAI Chat Completions protocol, so existing OpenAI client libraries work by changing the base URL to http://<console-address>:8080/v1.\n\nThe API is off until it is turned on with L3 on the console's chat screen, which then shows the address; Settings (OPTIONS) > API and web chat can have it on every time Garlic opens. Opening http://<console-address>:8080/ in a browser on the same network shows a chat page that uses this API.\n\nOne request runs at a time; requests sent meanwhile wait their turn, up to 8 in all (more get 503, with Retry-After: 5). While the model answers, the console's screen says so and the conversation that was on it is cleared. Circle on the controller stops the reply: the client gets what was written so far, with finish_reason \"length\". A client that closes or resets its connection ends the reply too.\n\nThe context window is 16384 tokens (GET /v1/models reports it as context_length). The messages, the tools' JSON and the reply share it. Without max_tokens the reply may use the rest of it. A request that does not fit gets 400 with the code context_length_exceeded and the numbers, worded as OpenAI words them.\n\nReasoning follows the console's think mode unless the request chooses: the last message may end with /think or /no_think, or the request may set chat_template_kwargs.enable_thinking. The reasoning comes apart from the answer, in reasoning_content.\n\nTools work as in OpenAI's API: tools and tool_choice in the request, tool_calls in the reply (finish_reason \"tool_calls\"), the results back as messages with role \"tool\". A streamed reply sends its text as it comes and each call whole, after the text. With stream_options.include_usage the stream ends with a chunk of usage before data: [DONE].\n\nThe console keeps what it read of the last conversation, so a request that continues it only reads its new messages.\n\nA request body may be up to 1 MiB with up to 65536 JSON values. Parameters the console does not implement (for example logprobs, logit_bias, presence_penalty) are ignored. Only n = 1 is supported. Every answer allows any origin (CORS), so pages in a browser can call the API.",
+    "description": "Garlic LLM runs Qwen3.5 on the PS4's own GPU. This API speaks the OpenAI Chat Completions protocol, so existing OpenAI client libraries work by changing the base URL to http://<console-address>:8080/v1.\n\nThe API is off until it is turned on with L3 on the console's chat screen, which then shows the address; Settings (OPTIONS) > API and web chat can have it on every time Garlic opens. Opening http://<console-address>:8080/ in a browser on the same network shows a chat page that uses this API.\n\nOne request runs at a time; requests sent meanwhile wait their turn, up to 8 in all (more get 503, with Retry-After: 5). While the model answers, the console's screen says so and the conversation that was on it is cleared. Circle on the controller stops the reply: the client gets what was written so far, with finish_reason \"length\". A client that closes or resets its connection ends the reply too.\n\nThe context window is 16384 tokens (GET /v1/models reports it as context_length). The messages, the tools' JSON and the reply share it. Without max_tokens the reply may use the rest of it. A request that does not fit gets 400 with the code context_length_exceeded and the numbers, worded as OpenAI words them.\n\nReasoning follows the console's think mode unless the request chooses: the last message may end with /think or /no_think, or the request may set chat_template_kwargs.enable_thinking. The reasoning comes apart from the answer, in reasoning_content.\n\nTools work as in OpenAI's API: tools and tool_choice in the request, tool_calls in the reply (finish_reason \"tool_calls\"), the results back as messages with role \"tool\". A streamed reply sends its text as it comes and each call whole, after the text. With stream_options.include_usage the stream ends with a chunk of usage before data: [DONE].\n\nThe console keeps what it read of the last conversation, so a request that continues it only reads its new messages.\n\nA request body may be up to 1 MiB with up to 65536 JSON values. With logprobs: true each token of the answer comes with its log probability, and with top_logprobs the most likely tokens at that place (see ChatCompletionRequest.logprobs for what the numbers are). Parameters the console does not implement (for example logit_bias, presence_penalty) are ignored. Only n = 1 is supported. Every answer allows any origin (CORS), so pages in a browser can call the API.",
     "license": { "name": "GPL-3.0", "url": "https://github.com/leonardo-alegria/garlic-llm/blob/main/LICENSE" }
   },
   "servers": [
@@ -270,6 +270,8 @@
           },
           "seed": { "type": "integer", "minimum": 0, "description": "Makes the sampling repeatable." },
           "n": { "type": "integer", "const": 1, "default": 1 },
+          "logprobs": { "type": ["boolean", "null"], "default": false, "description": "true: choices[0].logprobs lists each token of the answer with its log probability. The number is the model's own: the log softmax of its logits at temperature 1, over its whole vocabulary, before the 0.05 min-p filter the sampler uses, so it does not depend on temperature or seed (the token itself was drawn with them). The reasoning's tokens and those of tool calls are not listed. The tokens written are the same with or without it. The 27B without its second block of GPU memory has no exact number: logprobs is null (in a stream, the chunks have none). A whole reply whose list would pass 4 MiB of JSON (about 3,200 tokens with top_logprobs 20) has null too; a stream has no such limit. Each token costs a little more time with it (the console reads that token's logits, about 1 MiB)." },
+          "top_logprobs": { "type": ["integer", "null"], "minimum": 0, "maximum": 20, "default": 0, "description": "With logprobs: true, the most likely tokens at each place, most likely first, with the same kind of number. Needs logprobs: true." },
           "chat_template_kwargs": {
             "type": "object",
             "properties": {
@@ -335,11 +337,36 @@
                     "tool_calls": { "type": "array", "items": { "$ref": "#/components/schemas/ToolCall" } }
                   }
                 },
+                "logprobs": { "$ref": "#/components/schemas/Logprobs" },
                 "finish_reason": { "type": "string", "enum": ["stop", "length", "tool_calls"] }
               }
             }
           },
           "usage": { "$ref": "#/components/schemas/Usage" }
+        }
+      },
+      "TokenLogprob": {
+        "type": "object",
+        "required": ["token", "logprob", "bytes"],
+        "properties": {
+          "token": { "type": "string", "description": "The token's text. A token that is part of a character (its bytes are not whole UTF-8) is written as bytes:\\xNN..." },
+          "logprob": { "type": "number", "maximum": 0, "description": "Natural log of its probability (see ChatCompletionRequest.logprobs)." },
+          "bytes": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 255 }, "description": "The token's UTF-8 bytes. Those of the listed tokens, joined, are the content; before a tool call, the last token's may go on into the blank that the content leaves out (for example .\\n\\n)." }
+        }
+      },
+      "Logprobs": {
+        "type": ["object", "null"],
+        "description": "Only with logprobs: true. null when the model has no exact number (the 27B without its second block of GPU memory), or in a whole reply whose list would pass 4 MiB of JSON (about 3,200 tokens with top_logprobs 20). In a stream, chunks then have no logprobs field, and there is no size limit.",
+        "properties": {
+          "content": {
+            "type": "array",
+            "items": {
+              "allOf": [
+                { "$ref": "#/components/schemas/TokenLogprob" },
+                { "type": "object", "required": ["top_logprobs"], "properties": { "top_logprobs": { "type": "array", "maxItems": 20, "items": { "$ref": "#/components/schemas/TokenLogprob" }, "description": "top_logprobs of them, most likely first." } } }
+              ]
+            }
+          }
         }
       },
       "ChatCompletionChunk": {
@@ -376,6 +403,7 @@
                     }
                   }
                 },
+                "logprobs": { "$ref": "#/components/schemas/Logprobs", "description": "With logprobs: true, the tokens whose last byte is in this chunk's content (before a tool call, also one that ends in the blank left out: then the chunk may have no content). None when the model has no exact number." },
                 "finish_reason": { "type": ["string", "null"], "enum": ["stop", "length", "tool_calls", null] }
               }
             }

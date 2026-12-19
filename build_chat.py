@@ -50,12 +50,12 @@ if "--4b" in sys.argv:
     TITLE, VERSION, TITLE_ID, SUFFIX = "Garlic LLM 4B", "1.17", "PSAI00002", "02"
     REMOTE = "/data/pkg/Garlic-LLM-4B.pkg"
 elif B27:
-    TITLE, VERSION, TITLE_ID, SUFFIX = "Garlic LLM 27B", "1.22", "PSAI00027", "27"
+    TITLE, VERSION, TITLE_ID, SUFFIX = "Garlic LLM 27B", "1.23", "PSAI00027", "27"
     REMOTE = "/data/pkg/Garlic-LLM-27B.pkg"
 else:
     # the 9B alone is "Garlic LLM 9B"; the package with both, which takes its place under the same title ID, is the
     # plain "Garlic LLM": the home screen's name says which one is installed
-    TITLE, VERSION, TITLE_ID, SUFFIX = ("Garlic LLM" if DUAL else "Garlic LLM 9B"), "1.22", "PSAI00001", "01"
+    TITLE, VERSION, TITLE_ID, SUFFIX = ("Garlic LLM" if DUAL else "Garlic LLM 9B"), "1.23", "PSAI00001", "01"
     REMOTE = "/data/pkg/Garlic-LLM.pkg"
 if "--test" in sys.argv:
     TITLE, TITLE_ID, SUFFIX = TITLE.replace("Garlic LLM", "Garlic LLM test"), "PSAI00009", "09"
