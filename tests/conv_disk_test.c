@@ -9,7 +9,9 @@
 //  - a byte changed anywhere (ids, state, cache, headers), or a file cut short, is never read as good;
 //  - the power going off at every call that writes, and in the middle of every write, while a conversation is kept,
 //    grows by a turn or takes another one's slot: after the next start every slot holds a whole conversation that was
-//    kept before or the whole new one, and the slot that was not being written is untouched.
+//    kept before or the whole new one, and the slot that was not being written is untouched;
+//  - one state in a file of its own (conv_blob_*): read back byte by byte under its key only; the room it needs; a
+//    byte changed, a file cut short, a run that fails and the power going off at every write never read as good.
 // Build and run (from the repository's root):
 //   zig cc -std=gnu99 -Wall -Wextra -g -O1 -fsanitize=undefined -I chat tests/conv_disk_test.c -o
 //   build/conv_disk_test.exe && build/conv_disk_test.exe build
@@ -21,6 +23,7 @@
 
 #define CONV_TEST
 #define CONV_BUF 1000   // (small, so that a file is many writes)
+#include "close_fail.h"   // (a close that fails: test_blob)
 #include "../chat/conv_disk.c"
 
 static int checks, fails;
@@ -117,6 +120,14 @@ static long file_size(const char* ext, int slot) {
     char p[512];
     if (slot < 0) snprintf(p, sizeof(p), "%s.%s", prefix, ext);
     else snprintf(p, sizeof(p), "%s%d.%s", prefix, slot, ext);
+    FILE* f = fopen(p, "rb");
+    if (!f) return -1;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fclose(f);
+    return n;
+}
+static long file_size_of(const char* p) {
     FILE* f = fopen(p, "rb");
     if (!f) return -1;
     fseek(f, 0, SEEK_END);
@@ -478,6 +489,125 @@ static void test_power(void) {
     CHECK(ask(10, 4100, 4100) == 1800);
 }
 
+// ---- one state on its own ------------------------------------------------------------------------------------------
+#define BLOB_POS 1500   // (the model's cache of 1500 positions and its state: two runs, 18300 bytes)
+static int blob_runs(void* user, int act, ConvRunFn run, void* io) {
+    (void)user;
+    if (act && runs_fail_at && ++runs_calls == runs_fail_at) return -1;
+    return run(io, kv_a, (uint64_t)BLOB_POS * 8) || run(io, state, STATE);
+}
+static char blob_path[512];
+static void blob_wipe_memory(void) { memset(kv_a, 0xEE, sizeof(kv_a)), memset(state, 0xEE, sizeof(state)); }
+static int blob_same(int c) {
+    model(c, BLOB_POS, want_a, want_b, want_state);
+    return !memcmp(kv_a, want_a, (size_t)BLOB_POS * 8) && !memcmp(state, want_state, STATE);
+}
+static int blob_untouched(void) { return kv_a[0][0] == 0xEE && kv_a[BLOB_POS - 1][7] == 0xEE && state[0] == 0xEE; }
+static void blob_flip(long at) {
+    FILE* f = fopen(blob_path, "r+b");
+    if (!f) return;
+    fseek(f, at, SEEK_SET);
+    int ch = fgetc(f);
+    fseek(f, at, SEEK_SET);
+    fputc(ch ^ 0x01, f);
+    fclose(f);
+}
+
+static void test_blob(void) {
+    const uint64_t size = (uint64_t)BLOB_POS * 8 + STATE;
+    uint64_t bytes;
+    wipe();
+    remove(blob_path);
+    // kept and read back, only under its key
+    model(10, BLOB_POS, kv_a, kv_b, state);
+    disk_free = 1 << 30;
+    CHECK(conv_blob_save(blob_path, 111, disk_free, 0, blob_runs, NULL, &bytes) == 0 && bytes == size);
+    CHECK(file_size_of(blob_path) == (long)(64 + size));
+    blob_wipe_memory();
+    CHECK(conv_blob_load(blob_path, 112, blob_runs, NULL, &bytes) == -1 && blob_untouched());
+    CHECK(conv_blob_load(blob_path, 111, blob_runs, NULL, &bytes) == 0 && bytes == size && blob_same(10));
+    CHECK(conv_blob_load(blob_path, 111, blob_runs, NULL, &bytes) == 0 && blob_same(10));   // (as often as asked)
+    // the room: the disk keeps `reserve` free, the old file counted as freed; not tried leaves the old one
+    model(20, BLOB_POS, kv_a, kv_b, state);
+    disk_free = 1000;
+    CHECK(conv_blob_save(blob_path, 222, disk_free, 0, blob_runs, NULL, &bytes) == 0);   // (1000 + the old one: enough)
+    disk_free = 999;
+    CHECK(conv_blob_save(blob_path, 333, disk_free, 1000, blob_runs, NULL, &bytes) == 1);
+    blob_wipe_memory();
+    CHECK(conv_blob_load(blob_path, 333, blob_runs, NULL, &bytes) == -1 && blob_untouched());
+    CHECK(conv_blob_load(blob_path, 222, blob_runs, NULL, &bytes) == 0 && blob_same(20));
+    disk_free = -1;   // the system does not say (the console): written all the same, whatever the reserve
+    model(25, BLOB_POS, kv_a, kv_b, state);
+    CHECK(conv_blob_save(blob_path, 334, disk_free, 1000, blob_runs, NULL, &bytes) == 0);
+    blob_wipe_memory();
+    CHECK(conv_blob_load(blob_path, 222, blob_runs, NULL, &bytes) == -1 && blob_untouched());
+    CHECK(conv_blob_load(blob_path, 334, blob_runs, NULL, &bytes) == 0 && blob_same(25));
+    remove(blob_path);   // (and with no old file)
+    CHECK(conv_blob_save(blob_path, 335, disk_free, 0, blob_runs, NULL, &bytes) == 0);
+    CHECK(file_size_of(blob_path) == (long)(64 + size));
+    // the disk refuses the last write, seen at the close (a full disk that did not say so): not kept, nothing left to
+    // read back, whatever the room said
+    for (int k = 0; k < 2; k++) {
+        model(26, BLOB_POS, kv_a, kv_b, state);
+        disk_free = k ? 1 << 30 : -1;
+        close_fail = 1;
+        CHECK(conv_blob_save(blob_path, 336, disk_free, 0, blob_runs, NULL, &bytes) == -1 && !close_fail);
+        CHECK(file_size_of(blob_path) < 0);
+        blob_wipe_memory();
+        CHECK(conv_blob_load(blob_path, 336, blob_runs, NULL, &bytes) == -1 && blob_untouched());
+        CHECK(conv_blob_load(blob_path, 335, blob_runs, NULL, &bytes) == -1 && blob_untouched());
+        CHECK(conv_blob_save(blob_path, 335, disk_free, 0, blob_runs, NULL, &bytes) == 0);   // (as before, for below)
+    }
+    // a byte changed anywhere: never read as good (in the header: nothing read; in the state: the caller is told)
+    for (long at = 0; at < (long)(64 + size); at += at < 64 ? 1 : 997) {
+        model(30, BLOB_POS, kv_a, kv_b, state);
+        CHECK(conv_blob_save(blob_path, 444, 1 << 30, 0, blob_runs, NULL, &bytes) == 0);
+        blob_flip(at);
+        blob_wipe_memory();
+        int r = conv_blob_load(blob_path, 444, blob_runs, NULL, &bytes);
+        CHECK(r == (at < 64 ? -1 : -2));
+        if (at < 64) CHECK(blob_untouched());
+    }
+    // cut short, or another size of state: not read
+    model(30, BLOB_POS, kv_a, kv_b, state);
+    CHECK(conv_blob_save(blob_path, 555, 1 << 30, 0, blob_runs, NULL, &bytes) == 0);
+    {
+        FILE* f = fopen(blob_path, "rb");
+        uint8_t* d = malloc(64 + size);
+        size_t got = fread(d, 1, 64 + size - 1, f);
+        fclose(f);
+        f = fopen(blob_path, "wb");
+        fwrite(d, 1, got, f);
+        fclose(f);
+        free(d);
+    }
+    blob_wipe_memory();
+    CHECK(conv_blob_load(blob_path, 555, blob_runs, NULL, &bytes) == -1 && blob_untouched());
+    CHECK(conv_blob_load("no/such/folder/state", 555, blob_runs, NULL, &bytes) == -1 && blob_untouched());
+    // a run that fails while it is written: not kept, and the file is gone
+    model(30, BLOB_POS, kv_a, kv_b, state);
+    runs_calls = 0, runs_fail_at = 1;
+    CHECK(conv_blob_save(blob_path, 666, 1 << 30, 0, blob_runs, NULL, &bytes) == -1 && file_size_of(blob_path) < 0);
+    runs_fail_at = 0;
+    CHECK(conv_blob_save("no/such/folder/state", 666, 1 << 30, 0, blob_runs, NULL, &bytes) == -1);
+    // the power at every call that writes, and half way through every write: the new key never reads
+    for (int half = 0; half < 2; half++)
+        for (int at = 0; at < 64; at++) {
+            model(40, BLOB_POS, kv_a, kv_b, state);
+            CHECK(conv_blob_save(blob_path, 777, 1 << 30, 0, blob_runs, NULL, &bytes) == 0);
+            ops = 0, cut_at = at, cut_half = half, power_off = 0;
+            int r = conv_blob_save(blob_path, 778, 1 << 30, 0, blob_runs, NULL, &bytes);
+            int cut = power_off;
+            cut_at = -1, power_off = 0;
+            blob_wipe_memory();
+            int got = conv_blob_load(blob_path, 778, blob_runs, NULL, &bytes);
+            if (cut) CHECK(r != 0 && got != 0);
+            else CHECK(r == 0 && got == 0 && blob_same(40));
+            if (!cut) break;   // (every write was reached)
+        }
+    remove(blob_path);
+}
+
 int main(int argc, char** argv) {
     snprintf(prefix, sizeof(prefix), "%s/conv_disk_test_", argc > 1 ? argv[1] : ".");
     sig0 = (ConvSig){.format = CONV_FORMAT, .per_pos = PER_POS, .state_bytes = STATE, .idx_bytes = 4096, .kv_kbits = 4,
@@ -491,6 +621,8 @@ int main(int argc, char** argv) {
     test_signature();
     test_damage();
     test_power();
+    snprintf(blob_path, sizeof(blob_path), "%sstate", prefix);
+    test_blob();
     wipe();
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;

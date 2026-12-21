@@ -52,6 +52,8 @@ static void weights_locate(char* path) { (void)path; }
 static uint32_t t27_act_mode(const char* s, size_t n) { return (void)s, (void)n, 0; }
 static int t27_state_mode(const char* s, size_t n, int model) { return (void)s, (void)n, model; }
 static int t27_kv_bits(const char* s, size_t n, uint32_t* kb, uint32_t* vb) { return (void)s, (void)n, (void)kb, (void)vb, 0; }
+static uint32_t t27_msad_splits(const char* s, size_t n, int pro) { return (void)s, (void)n, (void)pro, 0; }
+static void t27_msad_said(char* d, size_t dn, const char* s, size_t n) { (void)dn, (void)s, (void)n, d[0] = 0; }
 
 // The index: `idx_n` bytes that end where a page without access starts
 #define GUARD_ROOM (1u << 20)

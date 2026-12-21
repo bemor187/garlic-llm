@@ -3,7 +3,10 @@
 // Groups of 8 tokens while 8 are left when the shape has an 8-token variant (swar_tune's v8), the rest in groups of
 // up to 4 as before; none of 8 when kernels.bin lacks them, /data/garlic_lotes.txt turned them off, the shape was not
 // timed, its variant is missing for the format, or swar_fixed is set. Split-K with 8 tokens: the parts go to yp and
-// sum_split adds 8 rows; a matrix taller than yp's rows runs the plain 8 waves instead.
+// sum_split adds 8 rows; a matrix taller than yp's rows runs the plain 8 waves instead. The fixed table (swar_base):
+// variants that exist for each format and fit each shape, in the kernels.bin given, for every q4s / q3s shape of
+// chat/assets_9b/model.idx; /data/garlic_swar.txt's modes; swar_pick keeps the table's variant only when it ran and
+// matched, and times the shape otherwise.
 // Build and run (from the repository's root):
 //   zig cc -std=gnu99 -Wall -Wextra -g -O1 -I chat tests/swar_groups_test.c -o build/swar_groups_test.exe && build/swar_groups_test.exe chat/assets_9b/kernels.bin
 // The argument (optional): a kernels.bin whose kernel names stand for "what kernels.bin has"; without it, the names
@@ -163,6 +166,7 @@ int main(int argc, char** argv) {
     } else {
         for (int i = 0; i < 7; i++) snprintf(have[nhave++], 32, "%s", NEW8[i]);
     }
+    int nhave_all = nhave;
 
     // the 8-token kernels: q4s w8 / w8_r4 / w4_r2_o5 / w8_s2, q3s w8 / w4_r2 / w4, in their slots
     CHECK(setup(1) == 7);
@@ -263,6 +267,142 @@ int main(int argc, char** argv) {
     swar_mm(&E, DIN, 0x900000000ull, Y0, 8, 0, 0);
     CHECK(ndisp == 3 && is_mv(1, "swar_mv4_w8", DIN, 0, Y0, 97, 512, 0, 0) &&
           is_mv(2, "swar_mv4_w8", DIN, 4, yrow(DIN, 4), 97, 512, 0, 0));
+
+    // ---- the fixed table (swar_base), swar_base_mode and swar_pick ----
+    nhave = nhave_all;   // (what kernels.bin has again)
+    // every entry names variants that exist for its format and fit it: q3s has no w16 and no 8-token w8_r4,
+    // w4_r2_o5 or w8_s2; split-K only up to SWAR_SPLIT_ROWS (12416: engine.c); no shape twice
+    int nb = (int)(sizeof(swar_base) / sizeof(swar_base[0]));
+    for (int i = 0; i < nb; i++) {
+        const SwarBase* b = &swar_base[i];
+        CHECK(b->fmt == 6 || b->fmt == 8);
+        for (int n = 0; n < 4; n++) {
+            CHECK(b->v[n] < 5 && !(b->fmt == 8 && b->v[n] == 2));
+            CHECK(swar_split[b->v[n]] == 1 || b->rows <= 12416);
+        }
+        CHECK(b->v8 == 255 || (b->v8 < SWAR8_NV && (b->fmt == 6 ? b->v8 < 4 : b->v8 == 0 || b->v8 >= 4)));
+        CHECK(b->v8 == 255 || swar8_split[b->v8] == 1 || b->rows <= 12416);
+        for (int j = 0; j < i; j++)
+            CHECK(!(swar_base[j].fmt == b->fmt && swar_base[j].rows == b->rows && swar_base[j].cols == b->cols));
+        Tensor q = {.rows = b->rows, .cols = b->cols, .fmt = b->fmt};
+        CHECK(swar_base_find(&q) == b);
+        // and the kernels.bin given has each of them
+        if (argc > 1) {
+            static const char* var[5] = {"w4", "w8", "w16", "w8_s2", "w8_s4"};
+            char nm[32];
+            for (int n = 0; n < 4; n++) {
+                snprintf(nm, sizeof(nm), "%s_mv%d_%s", b->fmt == 8 ? "swar3" : "swar", n + 1, var[b->v[n]]);
+                CHECK(kernel_opt(&E, nm) != NULL);
+            }
+            if (b->v8 != 255) {
+                snprintf(nm, sizeof(nm), "%s_mv8_%s", b->fmt == 8 ? "swar3" : "swar", swar8_names[b->v8]);
+                CHECK(kernel_opt(&E, nm) != NULL);
+            }
+        }
+    }
+    {   // a shape it does not hold (another rows, another format): timed
+        Tensor q = {.rows = 4096, .cols = 4096, .fmt = 8};
+        CHECK(swar_base_find(&q) == NULL);
+        q = (Tensor){.rows = 16384, .cols = 4096, .fmt = 6};
+        CHECK(swar_base_find(&q) == NULL);
+    }
+    // every q4s / q3s shape swar_tune meets is in the table (run from the repository's root): the 9B's model.idx, the
+    // MTP head's in mtp.idx (its "<QQIIQI" records from byte 156, engine_spec.inc spec_init) and the draft's rows of
+    // lm_head (nd of mtp.idx, at byte 4, by lm_head's columns)
+    uint32_t head_cols = 0;
+    FILE* mf = fopen("chat/assets_9b/model.idx", "rb");
+    CHECK(mf != NULL);
+    if (mf) {
+        static uint8_t d[1 << 16];
+        size_t sz = fread(d, 1, sizeof(d), mf);
+        fclose(mf);
+        uint32_t nt = 0, held = 0, swar_t = 0, head_rows = 0;
+        memcpy(&nt, d + 188, 4);
+        for (uint32_t i = 0; i < nt && 224 + (size_t)(i + 1) * 36 <= sz; i++) {
+            Tensor q = {0};
+            memcpy(&q.rows, d + 224 + i * 36 + 16, 4);
+            memcpy(&q.cols, d + 224 + i * 36 + 20, 4);
+            memcpy(&q.fmt, d + 224 + i * 36 + 32, 4);
+            if (q.fmt != 6 && q.fmt != 8) continue;
+            swar_t++;
+            held += swar_base_find(&q) != NULL;
+            if (q.fmt == 6 && q.rows > head_rows) head_rows = q.rows, head_cols = q.cols;   // (lm_head: the tallest)
+        }
+        printf("chat/assets_9b/model.idx: %u q4s / q3s matrices, %u of them in the fixed table\n", swar_t, held);
+        CHECK(swar_t > 0 && held == swar_t);
+    }
+    mf = fopen("chat/assets_9b/mtp.idx", "rb");
+    CHECK(mf != NULL);
+    if (mf) {
+        static uint8_t d[4096];
+        size_t sz = fread(d, 1, sizeof(d), mf);
+        fclose(mf);
+        uint32_t nd = 0, held = 0, swar_t = 0;
+        CHECK(sz >= 156 + 12 * 36 && !memcmp(d, "PMTP", 4));
+        memcpy(&nd, d + 4, 4);
+        for (uint32_t i = 0; i < 12 && 156 + (size_t)(i + 1) * 36 <= sz; i++) {
+            Tensor q = {0};
+            memcpy(&q.rows, d + 156 + i * 36 + 16, 4);
+            memcpy(&q.cols, d + 156 + i * 36 + 20, 4);
+            memcpy(&q.fmt, d + 156 + i * 36 + 32, 4);
+            if (q.fmt != 6) continue;   // (spec_load tunes the head's q4s matrices)
+            swar_t++;
+            held += swar_base_find(&q) != NULL;
+        }
+        Tensor dr = {.rows = nd, .cols = head_cols, .fmt = 6};
+        int draft = nd && head_cols && swar_base_find(&dr) != NULL;
+        printf("chat/assets_9b/mtp.idx: %u q4s matrices, %u of them in the fixed table; the draft's %ux%u rows %s\n",
+               swar_t, held, nd, head_cols, draft ? "too" : "NOT");
+        CHECK(swar_t > 0 && held == swar_t && draft);
+    }
+    // /data/garlic_swar.txt: "0" timed, "1" the table; else the table on a base PS4 and timed in Neo mode
+    CHECK(swar_base_mode(NULL, 0, 0) == 1 && swar_base_mode(NULL, 0, 1) == 0);
+    CHECK(swar_base_mode("0", 1, 0) == 0 && swar_base_mode("0\n", 2, 1) == 0);
+    CHECK(swar_base_mode("1", 1, 0) == 1 && swar_base_mode("1\r\n", 3, 1) == 1);
+    CHECK(swar_base_mode("", 0, 0) == 1 && swar_base_mode("x", 1, 1) == 0 && swar_base_mode("x", 1, 0) == 1);
+    {   // swar_pick: dt < 0 not run; ok 0 WRONG
+        double dt[5] = {0.30, 0.20, -1, 0.10, 0.25};
+        uint8_t ok[5] = {1, 1, 0, 0, 1};
+        CHECK(swar_pick(-1, dt, ok, 5, 1) == 1);   // timed: s2 is faster but WRONG; w16 did not run
+        CHECK(swar_pick(1, dt, ok, 5, 1) == 1);    // fixed: the table's ran and matched
+        CHECK(swar_pick(4, dt, ok, 5, 1) == 4);    // (even when it is not the fastest)
+        CHECK(swar_pick(0, dt, ok, 5, 1) == 0);
+        CHECK(swar_pick(3, dt, ok, 5, 1) == -1);   // its result did not match: time the shape
+        CHECK(swar_pick(2, dt, ok, 5, 1) == -1);   // it could not run (kernels.bin, split-K too tall)
+        CHECK(swar_pick(255, dt, ok, 5, 1) == -1);
+        double d2[6] = {-1, -1, -1, -1, -1, -1};
+        uint8_t o2[6] = {0};
+        CHECK(swar_pick(-1, d2, o2, 6, 255) == 255);   // nothing matched: the default
+        double d3[5] = {0.2, 0.2, 0.2, -1, -1};
+        uint8_t o3[5] = {1, 1, 1, 0, 0};
+        CHECK(swar_pick(-1, d3, o3, 5, 1) == 0);   // a tie keeps the first
+    }
+    // the table's entries as swar_tune leaves them: down 4096x12288 with 13 rows (8 with w8, 4 with s2, 1 with w8)
+    // and gate + up with 16 rows (2 reads with swar3 w4_r2), the same kernels as timing them would give
+    setup(1);
+    {
+        Tensor q = {.rows = 4096, .cols = 12288, .fmt = 6};
+        const SwarBase* b = swar_base_find(&q);
+        CHECK(b && b->v8 == 0 && b->v[3] == 3 && b->v[0] == 1);
+        if (b) {   // (a table without down has failed above; nothing to run)
+            memcpy(E.swar_tab[0].v, b->v, 4), E.swar_tab[0].v8 = b->v8;
+            swar_mm(&E, DOWN, 0x900000000ull, Y0, 13, 0, 0);
+            CHECK(ndisp == 5 && is_mv(1, "swar_mv8_w8", DOWN, 0, Y0, 32, 512, 0, 0) &&
+                  is_mv(2, "swar_mv4_w8_s2", DOWN, 8, YP, 64, 512, 0, 0) &&
+                  is_sum(3, yrow(DOWN, 8), 4 * 4096, 2, 0, 0) &&
+                  is_mv(4, "swar_mv1_w8", DOWN, 12, yrow(DOWN, 12), 32, 512, 0, 0));
+        }
+        q = (Tensor){.rows = 24576, .cols = 4096, .fmt = 8};
+        b = swar_base_find(&q);
+        CHECK(b && b->v8 == 4);
+        if (b) {
+            memcpy(E.swar_tab[1].v, b->v, 4), E.swar_tab[1].v8 = b->v8;
+            ndisp = 0;
+            swar_mm(&E, GATEUP, 0x900000000ull, Y0, 16, 0, 0);
+            CHECK(ndisp == 3 && is_mv(1, "swar3_mv8_w4_r2", GATEUP, 0, Y0, 192, 256, 0, 0) &&
+                  is_mv(2, "swar3_mv8_w4_r2", GATEUP, 8, yrow(GATEUP, 8), 192, 256, 0, 0));
+        }
+    }
 
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;

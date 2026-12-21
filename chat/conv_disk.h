@@ -84,6 +84,23 @@ int conv_save(Conv* c, const uint32_t* ids, uint32_t n, const void* state, ConvR
 void conv_drop(Conv* c, int slot);
 uint64_t conv_bytes(const Conv* c);   // all the slots' files
 int64_t conv_free(const Conv* c);     // the free bytes of the disk the files are on; -1: the system does not say
+int64_t conv_free_at(const char* path);   // the same for the disk a file of this path is on
+
+// One state in a file of its own, for as long as the app runs (the 27B's parked state where the park has no place:
+// api_run.inc): a header with a key the caller makes (another for every save, and never one of an earlier run of the
+// app), then the runs of memory `runs` gives, with their CRC-32. Not synced nor renamed: the header is written last, a
+// file whose header, key, size or checksum is not this save's is never used, and a file of an earlier run has
+// another key. runs(user, 0, ...) only counts (nothing is read or written); runs(user, 1, ...) reads or writes.
+typedef int (*ConvBlobFn)(void* user, int act, ConvRunFn run, void* arg);
+// Writes it, unless the disk would keep less than `reserve` bytes free (`room`: its free bytes now, conv_free_at; the
+// old file counted as freed; -1, not known, as on the console, where the app may not ask: written all the same, as
+// the conversation's files are). *bytes: the runs' size. 0; 1: not tried, for the room (what was there stays); -1:
+// not kept (the file is removed when it was begun: a disk that fills up meanwhile leaves nothing).
+int conv_blob_save(const char* path, uint64_t key, int64_t room, uint64_t reserve, ConvBlobFn runs, void* user,
+                   uint64_t* bytes);
+// Reads it back into the runs' memory: 0; -1 when there is no such file of that key and size (the memory is untouched);
+// -2 when a read failed or the checksum differs: the memory holds part of it and must not be used.
+int conv_blob_load(const char* path, uint64_t key, ConvBlobFn runs, void* user, uint64_t* bytes);
 
 uint32_t conv_crc32(uint32_t crc, const void* p, size_t n);
 

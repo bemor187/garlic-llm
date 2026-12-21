@@ -1,17 +1,19 @@
 // ---- (1.21) Settings: OPTIONS on the chat screen ------------------------------------------------------------------
 // Pages as in Garlic Imagine (ui_settings.inc draws them):
 //   App            the interface's language and the dictation's (apart, as other chat apps do), the colour theme; on a
-//                  PS4 Pro in Neo mode, the Pro mode on or off (neo.h)
+//                  PS4 Pro in Neo mode, the Pro mode on or off (neo.h); elsewhere, the extra memory on or off (the
+//                  console's second block)
 //   Conversation   the instructions the model reads first (Garlic's, one's own, or none) and how long it may think
 //   API and web    the API on / off (as L3), its key (none, or one made here), a QR code that opens the web chat
 //   Report and log the log as a QR code, to photograph and send
 //   Controls       what each button does
+//   Quit Garlic    (a row, last) the extra memory back to the console, and the app ends (main.c, app_quit)
 // The choices are kept in SETTINGS_FILE ("name value" lines), one's own instructions in PROMPT_FILE. Included by
 // main.c.
 
 #define SETTINGS_FILE "/data/garlic_settings.txt"
 #define PROMPT_FILE "/data/garlic_prompt.txt"
-#define GARLIC_VERSION "1.22"
+#define GARLIC_VERSION "1.23"
 
 static int set_lang = -1;          // the interface's language (LANG_*), -1: the console's
 static int set_asr = -1;           // the dictation's (ASR_CHOICES), -1: the interface's
@@ -21,6 +23,7 @@ static int set_custom_sat = 100, set_custom_dark;
 static int asr_started;            // the dictation's language when the app started (OrbisSystemParamLanguage)
 static int set_exit;               // OPTIONS on a page: every page closes
 static int set_neo = 1;            // a PS4 Pro: the engine in the Pro mode (neo.h), from the next start
+static int set_ext = 1;            // not in Neo mode: the console's second block asked for, from the next start
 
 // The colour themes, the same as Garlic Imagine's: what each one turns the blue accent into (-1: the blues as they
 // are), its saturation (%), and dark: 1 the dark theme, 2 Carbon, 4 pure red accents (ui_theme_ex)
@@ -84,15 +87,16 @@ static void write_file(const char* path, const char* s, size_t n) {
 
 static void settings_save(void) {
     char s[256];
-    int n = snprintf(s, sizeof(s), "lang %d\nasr %d\ntheme %d\ncustom %d %d %d\nprompt %d\nthink %d\nneo %d\n",
-                     set_lang, set_asr, set_theme, (int)set_custom_rgb, set_custom_sat, set_custom_dark, set_prompt,
-                     set_think, set_neo);
+    int n = snprintf(s, sizeof(s),
+                     "lang %d\nasr %d\ntheme %d\ncustom %d %d %d\nprompt %d\nthink %d\nneo %d\next %d\n", set_lang,
+                     set_asr, set_theme, (int)set_custom_rgb, set_custom_sat, set_custom_dark, set_prompt, set_think,
+                     set_neo, set_ext);
     write_file(SETTINGS_FILE, s, (size_t)n);
 }
 
-// The choices of the last session, before anything is drawn (the loading screen already has the theme). The
-// interface's language: the one chosen, else the console's.
-static void settings_load(void) {
+// The choices of the last session as they were kept, read first of all: main.c needs the extra memory's before it
+// asks for the second block (settings_load does the rest, once the console's language is known)
+static void settings_read(void) {
     size_t n = 0;
     char* s = (char*)read_all(SETTINGS_FILE, &n);
     if (s) {
@@ -112,12 +116,19 @@ static void settings_load(void) {
                 } else if (sscanf(l, "prompt %d", &a) == 1) set_prompt = a >= 0 && a <= 2 ? a : 0;
                 else if (sscanf(l, "think %d", &a) == 1) set_think = a >= 0 && a <= 2 ? a : 1;
                 else if (sscanf(l, "neo %d", &a) == 1) set_neo = a != 0;
+                else if (sscanf(l, "ext %d", &a) == 1) set_ext = a != 0;
                 l = strchr(l, '\n');
                 if (l) l++;
             }
         }
         free(s);
     }
+}
+
+// The rest, before anything is drawn (the loading screen already has the theme). The interface's language: the one
+// chosen, else the console's.
+static void settings_load(void) {
+    size_t n = 0;
     char* p = (char*)read_all(PROMPT_FILE, &n);   // one's own instructions
     if (p) {
         if (n >= sizeof(own_prompt)) n = sizeof(own_prompt) - 1;
@@ -129,9 +140,9 @@ static void settings_load(void) {
     eng_neo_off = !set_neo;   // (engine_init reads it)
     ui_lang = set_lang >= 0 ? set_lang : lang_from_system(sys_lang);
     say("settings: interface %s (%s), dictation %d, theme %d, instructions %s (%d bytes of one's own), think %d, "
-        "Pro mode %s", lang_codes[ui_lang], set_lang < 0 ? "the console's" : "chosen", asr_lang_code(), set_theme,
-        set_prompt == 0 ? "Garlic's" : set_prompt == 1 ? "one's own" : "none", (int)strlen(own_prompt), set_think,
-        set_neo ? "on" : "off");
+        "Pro mode %s, extra memory %s", lang_codes[ui_lang], set_lang < 0 ? "the console's" : "chosen",
+        asr_lang_code(), set_theme, set_prompt == 0 ? "Garlic's" : set_prompt == 1 ? "one's own" : "none",
+        (int)strlen(own_prompt), set_think, set_neo ? "on" : "off", set_ext ? "on" : "off");
 }
 
 // What GET /garlic/ui tells the web chat: the theme's colours and the interface's language
@@ -311,8 +322,10 @@ static int app_rows(SetRow* rows, char* lv, char* av, size_t n) {
     rows[0] = (SetRow){tr(S_UI_LANG), NULL, lv, SR_CHOICE, 0};
     rows[1] = (SetRow){tr(S_ASR_LANG), NULL, av, SR_CHOICE, 0};
     rows[2] = (SetRow){tr(S_THEME), NULL, tr(THEMES[set_theme].name), SR_CHOICE, 0};
-    if (sceKernelIsNeoMode() != 1) return 3;   // (a base PS4, or a Pro the system opened in its base mode)
-    rows[3] = (SetRow){tr(S_NEO_ROW), tr(S_NEO_ROW_DESC), NULL, SR_SWITCH, set_neo};
+    if (sceKernelIsNeoMode() != 1)   // (a base PS4, or a Pro the system opened in its base mode: the console's block)
+        rows[3] = (SetRow){tr(S_EXT_ROW), tr(S_EXT_ROW_DESC), NULL, SR_SWITCH, set_ext};
+    else
+        rows[3] = (SetRow){tr(S_NEO_ROW), tr(S_NEO_ROW_DESC), NULL, SR_SWITCH, set_neo};
     return 4;
 }
 
@@ -323,6 +336,19 @@ static void neo_switch(void) {
     say("settings: the Pro mode %s from the next start (the engine has it %s now)", set_neo ? "on" : "off",
         eng.neo ? "on" : "off");
     if (set_neo != eng.neo) toast(S_NEO_NEXT_START);
+}
+
+// The extra memory on or off: the second block the console lends at start-up (main.c, ext_block_open), asked for or
+// not from the next start. Off, the 9B reads up to 32K tokens instead of 64K and the 27B runs reduced, and nothing
+// lent is left behind when the system closes the app. Some consoles do not get the block back then (the PS button's
+// Close Application, or turning the console off with the app open) and freeze at the next app or package (issues
+// #47, #48 and #51): this is for them, and for "Quit Garlic" below.
+static void ext_switch(void) {
+    set_ext = !set_ext;
+    settings_save();
+    say("settings: the extra memory %s from the next start (this start has %u MiB of it)", set_ext ? "on" : "off",
+        (unsigned)(eng_ext_size >> 20));
+    if (set_ext != (eng_ext_size != 0)) toast(S_NEO_NEXT_START);
 }
 
 // The Custom theme's page: Red, Green and Blue (0-255) and Saturation (0-100 %) with Left / Right, faster while held;
@@ -450,6 +476,7 @@ static void app_page(void) {
         if (k == 0) ui_lang_menu();
         else if (k == 1) asr_lang_menu();
         else if (k == 2) theme_menu();
+        else if (sceKernelIsNeoMode() != 1) ext_switch();
         else neo_switch();
     }
 }
@@ -720,7 +747,7 @@ static void settings_run(void) {
     int focus = 0;
     set_exit = 0;
     while (!set_exit) {
-        SetRow rows[6];
+        SetRow rows[7];
         int n = 0;
         if (dual)   // (the package with both models: which one runs; the app restarts with the other)
             rows[n++] = (SetRow){tr(S_DUAL_ROW), tr(S_DUAL_ROW_DESC), DUAL_SELF_NAME, SR_CHOICE, 0};
@@ -729,6 +756,8 @@ static void settings_run(void) {
         rows[n++] = (SetRow){tr(S_OPT_API), tr(S_OPT_API_DESC), NULL, SR_PAGE, 0};
         rows[n++] = (SetRow){tr(S_OPT_REPORT), tr(S_OPT_REPORT_DESC), NULL, SR_PAGE, 0};
         rows[n++] = (SetRow){tr(S_OPT_HELP), tr(S_OPT_HELP_DESC), NULL, SR_PAGE, 0};
+        // (with the model's row, seven rows with their lines under them would reach the buttons' hints at the bottom)
+        rows[n++] = (SetRow){tr(S_QUIT_ROW), dual ? NULL : tr(S_QUIT_ROW_DESC), NULL, SR_ACTION, 0};
         int k = page_run(NULL, tr(S_SETTINGS), rows, n, &focus, NULL);
         if (k < 0) break;
         if (dual) k--;   // (the model's row came first: -1)
@@ -737,7 +766,8 @@ static void settings_run(void) {
         else if (k == 1) chat_page();
         else if (k == 2) api_page();
         else if (k == 3) report_page();
-        else help_page();
+        else if (k == 4) help_page();
+        else app_quit();   // (does not return)
     }
     set_exit = 0;
     say("settings: closed");

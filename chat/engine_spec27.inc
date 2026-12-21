@@ -191,6 +191,7 @@ static void spec27_setup(Engine* e) {
     say("MTP head: %u MiB of weights, cache and buffers; drafts from lm_head's first %u rows, up to %d a pass",
         (unsigned)(((e->next - next0) + (e->blk2_next - blk0)) >> 20), s->nd, s->kmax);
     {   // test aid, /data/garlic_mtpcheck.txt = N: the first N drafts' logits against the whole product's
+        // (the API's logprobs are null while it lasts: the check writes the rows they read)
         size_t fs;
         char* sw = (char*)read_file("/data/garlic_mtpcheck.txt", &fs);
         for (size_t i = 0; sw && i < fs && sw[i] >= '0' && sw[i] <= '9' && s->chk < 1000; i++)
@@ -548,6 +549,10 @@ int engine_spec_step(Engine* e, uint32_t tok, int pos, float temperature, uint32
     *n_out = j;
     e->last_row = r[j];
     *next = toks[j] = engine_token_of(e, r[j]);
+    // (the rows of the tokens kept and of the one drawn: the draft after this writes e->logits, not L)
+    // (none while the MTP check aid is on: its check writes row 0 of L before the reply reads it)
+    e->lp_rows = s->L, e->lp_ld = (uint64_t)s->ld_l * 4, e->lp_n = s->chk > 0 ? 0 : (uint32_t)j + 1;
+    for (int i = 0; i <= j; i++) e->lp_row[i] = r[i];
     // The head rests: its pair of pos waits (its h in Hc row 1 + m, the carry too; its x is the next pass's token)
     if (s27_rest(s) && j == 0 && m + 1 < s->pend_max) {
         if (!m) s->pq = (uint32_t)pos;

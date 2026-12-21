@@ -4,10 +4,11 @@
 //
 // Y[t] (+)= W X[t] for n rows of X (row-major, cols floats each) into Y rows of t->rows: the activations go to int8
 // per block of 32 once (quant_x8), then the weights are read once per group of 8 rows while 8 are left (swar_mv8_*:
-// when kernels.bin has them and swar_tune found one for this shape that matches 4 + 4 and is faster), and once per
-// group of up to 4 rows for the rest (swar_mv<n>), each with the variant swar_tune found fastest for this shape and
-// count (split-K ones add their parts with sum_split). Every token's sums keep the order of spec.h's kernel of the
-// same waves and split, so a token's bits depend on the variant, not on how many tokens share the read.
+// when kernels.bin has them and swar_tune chose one for this shape that matches 4 + 4), and once per group of up to 4
+// rows for the rest (swar_mv<n>), each with the variant swar_tune chose for this shape and count: the fixed table's
+// (swar_base) or the fastest (split-K ones add their parts with sum_split). Every token's sums keep the order of
+// spec.h's kernel of the same waves and split, so a token's bits depend on the variant, not on how many tokens share
+// the read.
 // gate (0 = none): a GPU word; when it is not 0 the kernels do nothing (the draft chain after it stopped).
 static const uint32_t swar_waves[5] = {4, 8, 16, 8, 8}, swar_split[5] = {1, 1, 1, 2, 4};
 
@@ -18,6 +19,55 @@ static const uint32_t swar8_waves[SWAR8_NV] = {8, 8, 4, 8, 4, 4}, swar8_split[SW
 
 int swar_fixed = -1;   // (tests: >= 0 forces one variant for every shape and token count, so n tokens sum like 1;
                        //  no groups of 8 then)
+
+// The fixed table: the variant for each of the 9B's shapes on a base PS4, for 1..4 tokens (swar_waves' index) and for
+// 8 (swar8_names' index; 255: groups of up to 4). Each is the variant with the lowest median time over eight start-ups'
+// swar_tune lines on a base PS4 with these kernels; for 8 tokens, the fastest when its median beat two reads of 4.
+// Timing at every start-up picked another variant whenever two were within the noise, and a variant changes the last
+// bits of the sums, so the same prompt could give other bits after a restart; with the table it gives the same ones.
+// swar_tune_shape still runs each of the table's variants once against w4 (4 + 4 tokens with w4 for 8) and times the
+// shape as before when one does not match or cannot run there (kernels.bin without it, split-K too tall for yp).
+typedef struct {
+    uint32_t fmt, rows, cols;
+    uint8_t v[4], v8;
+} SwarBase;
+static const SwarBase swar_base[] = {
+    {6, 12416, 4096, {0, 0, 0, 1}, 0},     // DeltaNet in: w4 w4 w4 w8; 8: w8
+    {6, 4096, 4096, {1, 1, 4, 1}, 0},      // DeltaNet out, attention out: w8 w8 s4 w8; 8: w8
+    {8, 24576, 4096, {1, 0, 0, 0}, 4},     // gate + up (q3s): w8 w4 w4 w4; 8: w4_r2
+    {6, 4096, 12288, {1, 4, 4, 3}, 0},     // down: w8 s4 s4 s2; 8: w8
+    {6, 10240, 4096, {0, 3, 3, 0}, 2},     // attention q, k, v: w4 s2 s2 w4; 8: w4_r2_o5
+    {6, 248192, 4096, {2, 0, 1, 0}, 255},  // lm_head: w16 w4 w8 w4; 8: none
+    {6, 32768, 4096, {0, 1, 1, 0}, 255},   // the draft's rows of lm_head: w4 w8 w8 w4 (one token a product)
+    {6, 4096, 8192, {1, 2, 1, 4}, 0},      // MTP head fc: w8 w16 w8 s4; 8: w8
+    {6, 24576, 4096, {2, 1, 0, 0}, 255},   // MTP head gate + up (q4s): w16 w8 w4 w4; 8: none
+};
+
+static const SwarBase* swar_base_find(const Tensor* t) {
+    for (size_t i = 0; i < sizeof(swar_base) / sizeof(swar_base[0]); i++)
+        if (swar_base[i].fmt == t->fmt && swar_base[i].rows == t->rows && swar_base[i].cols == t->cols)
+            return &swar_base[i];
+    return NULL;
+}
+
+// The fixed table or the timing, from /data/garlic_swar.txt (s, n bytes; NULL: no file): "0" times the variants at
+// start-up, "1" takes the table; without either, the table on a base PS4 and the timing in Neo mode (a PS4 Pro: more
+// compute units, other winners, and the table was not timed there). 1: the table, 0: timed.
+static int swar_base_mode(const char* s, size_t n, int neo_hw) {
+    if (s && n && (s[0] == '0' || s[0] == '1')) return s[0] == '1';
+    return !neo_hw;
+}
+
+// One token count's variant from what swar_tune_shape ran: dt[v] its time (< 0: not run), ok[v] its result matched
+// the reference's. want >= 0 (the fixed table): want when it ran and matched, else -1 (time the shape instead).
+// want < 0 (timed): the fastest that matched, else dflt.
+static int swar_pick(int want, const double* dt, const uint8_t* ok, int nv, int dflt) {
+    if (want >= 0) return want < nv && dt[want] >= 0 && ok[want] ? want : -1;
+    int p = -1;
+    for (int v = 0; v < nv; v++)
+        if (dt[v] >= 0 && ok[v] && (p < 0 || dt[v] < dt[p])) p = v;
+    return p < 0 ? dflt : p;
+}
 
 // The 8-token kernels that kernels.bin has, when on (/data/garlic_lotes.txt = 0: off, the prompt's products 4 tokens
 // a read as before). Returns how many it found.

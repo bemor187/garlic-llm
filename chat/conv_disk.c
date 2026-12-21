@@ -130,10 +130,10 @@ static int64_t os_size(const char* path) {
     return n < 0 ? -1 : n;
 }
 
-// The free bytes of the disk the files are on, -1 when the system does not say
-static int64_t os_free(const Conv* c) {
-    char dir[sizeof(c->prefix)];
-    snprintf(dir, sizeof(dir), "%s", c->prefix);
+// The free bytes of the disk a file of this path or prefix is on, -1 when the system does not say
+static int64_t os_free_at(const char* prefix) {
+    char dir[512];
+    snprintf(dir, sizeof(dir), "%s", prefix);
     char* slash = strrchr(dir, '/');
     if (slash && slash != dir) *slash = 0;
     else if (slash) slash[1] = 0;
@@ -152,6 +152,7 @@ static int64_t os_free(const Conv* c) {
     return (int64_t)u.s.f_bavail * (int64_t)u.s.f_bsize;
 #endif
 }
+static int64_t os_free(const Conv* c) { return os_free_at(c->prefix); }
 
 // ---- through the buffer -------------------------------------------------------------------------------------------
 typedef struct {
@@ -298,6 +299,7 @@ uint64_t conv_bytes(const Conv* c) {
 }
 
 int64_t conv_free(const Conv* c) { return os_free(c); }
+int64_t conv_free_at(const char* path) { return os_free_at(path); }
 
 // ---- the order of use ---------------------------------------------------------------------------------------------
 static void order_write(const Conv* c) {   // (not synced: if it is lost the slots count as used in their own order)
@@ -576,4 +578,65 @@ int conv_save(Conv* c, const uint32_t* ids, uint32_t n, const void* state, ConvR
     c->slot[t] = (ConvSlot){.used = 1, .n = n, .nonce = nonce, .kv_bytes = kv_new, .bytes = pt_new + kv_new};
     order_touch(c, t);
     return 0;
+}
+
+// ---- one state on its own -----------------------------------------------------------------------------------------
+typedef struct {
+    char magic[8];
+    uint32_t format, zero;
+    uint64_t key, bytes;
+    uint8_t zero2[24];
+    uint32_t data_crc, crc;   // of the runs; of the bytes before it
+} BlobHead;                   // then the runs
+_Static_assert(sizeof(BlobHead) == 64, "a state's header is 64 bytes");
+#define BLOB_MAGIC "GARLICST"
+
+static int blob_count(void* v, void* addr, uint64_t bytes) {
+    (void)addr;
+    *(uint64_t*)v += bytes;
+    return 0;
+}
+
+int conv_blob_save(const char* path, uint64_t key, int64_t room, uint64_t reserve, ConvBlobFn runs, void* user,
+                   uint64_t* bytes) {
+    *bytes = 0;
+    if (runs(user, 0, blob_count, bytes) || !*bytes) return -1;
+    int64_t had = os_size(path);
+    if (room >= 0 && (uint64_t)room + (uint64_t)(had > 0 ? had : 0) < *bytes + sizeof(BlobHead) + reserve) return 1;
+    Io io = {.fd = os_create(path, 1), .buf = malloc(CONV_BUF)};
+    BlobHead h;
+    memset(&h, 0, sizeof(h));   // (a header that does not stand until the end: the file is not read back meanwhile)
+    int bad = io.fd < 0 || !io.buf || os_write(io.fd, &h, sizeof(h));
+    if (!bad) {
+        io.crc = 0;
+        bad = runs(user, 1, io_put, &io) || io_flush(&io);
+    }
+    if (!bad) {
+        memcpy(h.magic, BLOB_MAGIC, 8);
+        h.format = CONV_FORMAT, h.key = key, h.bytes = *bytes, h.data_crc = io.crc;
+        h.crc = conv_crc32(0, &h, sizeof(h) - 4);
+        bad = os_lseek(io.fd, 0, SEEK_SET) != 0 || os_write(io.fd, &h, sizeof(h));
+    }
+    if (io.fd >= 0 && close(io.fd)) bad = 1;   // (a write the disk refuses at the end: not kept either)
+    free(io.buf);
+    if (bad && io.fd >= 0) os_unlink(path);
+    return bad ? -1 : 0;
+}
+
+int conv_blob_load(const char* path, uint64_t key, ConvBlobFn runs, void* user, uint64_t* bytes) {
+    *bytes = 0;
+    BlobHead h;
+    Io io = {.fd = open(path, O_RDONLY | O_BINARY)};
+    int r = -1;
+    if (io.fd < 0 || os_read(io.fd, &h, sizeof(h)) || memcmp(h.magic, BLOB_MAGIC, 8) || h.format != CONV_FORMAT ||
+        h.crc != conv_crc32(0, &h, sizeof(h) - 4) || h.key != key || runs(user, 0, blob_count, bytes) ||
+        h.bytes != *bytes || os_size(path) != (int64_t)(sizeof(h) + h.bytes) || !(io.buf = malloc(CONV_BUF)))
+        goto out;
+    r = -2;   // (from here on the memory is written)
+    if (runs(user, 1, io_get, &io) || io.crc != h.data_crc) goto out;
+    r = 0;
+out:
+    if (io.fd >= 0) close(io.fd);
+    free(io.buf);
+    return r;
 }

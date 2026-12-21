@@ -8,6 +8,7 @@
 // for Qwen3.5, shaders/qwen35.cl, whose DeltaNet layers replace attention by conv + delta rule).
 
 #include "engine.h"
+#include "logprob.h"
 #include "neo.h"
 
 #include <fcntl.h>
@@ -100,6 +101,9 @@ static int t27_park_keeps(const Engine* e, int pos0, int n);
 static int t27_attn(Engine* e, uint32_t layer, uint64_t qkv, uint32_t ldw, uint64_t q_norm, uint64_t k_norm,
                     uint64_t kc, uint64_t vc, uint32_t pos, uint32_t n, uint32_t ldq, uint64_t out, uint32_t ldo);
 static int t27_kv_bits(const char* s, size_t n, uint32_t* kb, uint32_t* vb);
+static uint32_t t27_msad_splits(const char* s, size_t n, int pro);
+static void t27_msad_said(char* d, size_t dn, const char* s, size_t n);
+static void t27_msad_alloc(Engine* e);
 // the long-context attention (engine_attn.inc, after dispatch()): the smaller caches' format, and whether it runs
 static inline int attn_long_format(Engine* e, int kbits, int vbits, uint64_t tab);
 static inline int attn_long_ok(Engine* e);
@@ -779,6 +783,7 @@ layout:;   // (again from here with 16K when 32K leaves too little)
             e->snap_floor = 0;   // (nothing else writes there)
         }
     }
+    t27_msad_alloc(e);   // (the 27B's prompt products by msad: last, from the top of the block, only if it fits)
 
     if (!e->rowtab) rows_drop(e);
     e->read_more = e->rowtab && e->row_nx ? (uint64_t)e->t[0].size : 0;   // (the embedding, for the extra rows)
@@ -861,8 +866,11 @@ static int fetch_row(Engine* e, uint32_t tok, float* dst) {
     return 0;
 }
 
+static void park_out_touch(Engine* e, int pos0);   // (engine_parkout.inc)
+
 uint64_t engine_kv_lend(Engine* e, uint64_t* size) {
     if (!e->kv_hi) return *size = 0, 0;
+    park_out_touch(e, (int)e->lend_ctx);   // (the cache of the positions past lend_ctx is lent: copies after them go)
     e->ctx_limit = e->lend_ctx;
     *size = e->kv_split;
     return e->kv_hi;
@@ -1181,18 +1189,19 @@ static void mmr(Engine* e, uint32_t idx, uint64_t X, uint64_t Y, uint32_t n, uin
 // n (<= PF_ROWS) tokens at positions pos0.., their embedding rows at `stage` (the CPU put them there, cpu_embed) or
 // dequantized from the table in GPU memory (the 4B: one embed dispatch per token, as step() does); with `sample`, the
 // token after the last one is drawn as in step().
+// Layers l0 .. l1 - 1 of a batch (all of them: 0, e->n_layers): the embedding with the first, the pick with the last.
 static void prefill(Engine* e, uint64_t stage, const uint32_t* tokens, uint32_t n, uint32_t pos0, int sample,
-                    float inv_temp, uint32_t seed) {
+                    float inv_temp, uint32_t seed, uint32_t l0, uint32_t l1) {
     uint32_t H = e->hidden;
-    if (e->cpu_embed) {
+    if (l0 == 0 && e->cpu_embed) {
         dispatch(e, e->k_copy, args(e, "ppu", stage, e->pf_x, n * H), n * H / 256, 256);
-    } else {
+    } else if (l0 == 0) {
         uint64_t emb = W(e, 0);
         for (uint32_t r = 0; r < n; r++)
             dispatch(e, e->k_embed, args(e, "pppupu", emb, emb + e->t[0].scales, e->last, tokens[r],
                                          e->pf_x + (uint64_t)r * H * 4, H), 1, 256);
     }
-    for (uint32_t i = 0; i < e->n_layers; i++) {
+    for (uint32_t i = l0; i < l1; i++) {
         uint32_t b = e->layer_base[i];
         int full = e->full_mask >> i & 1;
         uint32_t mlp = b + (full ? 6 : 8);
@@ -1267,7 +1276,7 @@ static void prefill(Engine* e, uint64_t stage, const uint32_t* tokens, uint32_t 
         dispatch(e, e->k_silur, args(e, "ppuu", e->pf_a, e->pf_h, e->inter, n), (n * e->inter + 255) / 256, 256);
         mmr(e, mlp + 1, e->pf_h, e->pf_x, n, 1);
     }
-    if (sample) {   // as step(): the last token's final norm, the logits and the pick
+    if (sample && l1 == e->n_layers) {   // as step(): the last token's final norm, the logits and the pick
         uint64_t xl = e->pf_x + (uint64_t)(n - 1) * H * 4;
         dispatch(e, e->k_rmsnorm, args(e, "pppuf", xl, W(e, 1), e->xn, H, (double)e->eps), 1, 256);
         matvec(e, e->head_idx, e->xn, e->logits);
@@ -1327,6 +1336,7 @@ static int submit_wait(Engine* e) {
     __asm__ volatile("mfence" ::: "memory");
     __asm__ volatile("lfence" ::: "memory");
     e->last_gpu_seconds = (double)(e->stamps[1] - e->stamps[0]) / 100.0e6;   // GPU timestamps tick at 100 MHz
+    if (e->last_gpu_seconds > e->sub_longest) e->sub_longest = e->last_gpu_seconds;
     return 0;
 }
 
@@ -1589,11 +1599,14 @@ static int asr27_gate(Engine* e) {
     return -1;
 }
 
+#include "engine_parkout.inc"   // the parked state written out by the caller (the API's file)
+
 void engine_kv_touch(Engine* e, int pos0, int n) {
     e->kv_high = pos0 + n;
     if (e->snap_n && (pos0 < e->snap_n || (e->snap_floor && pos0 + n > (int)e->snap_floor))) e->snap_n = 0;
     if (e->snap_n && !t27_snap_keeps(e, e->snap_n, pos0, n)) e->snap_n = 0;   // (the 27B's rings: engine_t27.inc)
     if (e->park_n && !t27_park_keeps(e, pos0, n)) e->park_n = 0;
+    park_out_touch(e, pos0);   // (written out: only its positions matter)
     if (e->pin_n && pos0 < e->pin_n) e->pin_n = 0;   // (the API's second state: positions before it change)
     // 16K and 32K: positions past lend_ctx are in kv_hi, so S3Gen's weights, if they were kept there after voice mode,
     // are about to be overwritten (voice mode reads them again when it starts)
@@ -1651,12 +1664,14 @@ int engine_rows_pass(Engine* e, const uint32_t* tokens, int n, int pos0, uint32_
     for (int i = 0; e->cpu_embed && i < n; i++)
         if (fetch_row(e, tokens[i], (float*)(uintptr_t)(e->staging + (uint64_t)i * rowb))) return -1;
     begin(e);
-    prefill(e, e->staging, tokens, (uint32_t)n, (uint32_t)pos0, 1, 0.0f, 1);
+    prefill(e, e->staging, tokens, (uint32_t)n, (uint32_t)pos0, 1, 0.0f, 1, 0, e->n_layers);
     if (submit_go(e) || submit_wait(e)) return -1;
     e->last_row = *(volatile uint32_t*)(uintptr_t)e->last;
     *next = engine_token_of(e, e->last_row);
     return 0;
 }
+
+#include "engine_parts.inc"   // how long a submission may run: the prompt's batches in parts
 
 int engine_run(Engine* e, const uint32_t* tokens, int n, int pos0, float temperature, uint32_t seed, uint32_t* next) {
     if (pos0 + n > (int)e->max_seq || pos0 + n > (int)e->ctx_limit) {
@@ -1670,11 +1685,13 @@ int engine_run(Engine* e, const uint32_t* tokens, int n, int pos0, float tempera
     engine_kv_touch(e, pos0, n);   // (the saved system prompt state and S3Gen's kept weights may be overwritten)
     float inv_temp = temperature > 0.0f ? 1.0f / temperature : 0.0f;
     double gpu = 0.0;
+    e->pf_parts = 0;
+    e->pf_longest = 0.0;
     int batched = e->pf && !e->pf_off && n >= 4;
 #ifdef GARLIC_SPEC
     if (spec_active(e)) batched = 1;   // (the MTP head needs the pairs of every position: engine_spec.inc)
 #endif
-    if (batched) {   // the prompt in batches of PF_ROWS tokens, one submission each
+    if (batched) {   // the prompt in batches of PF_ROWS tokens, each in one submission or more (engine_parts.inc)
         // two halves of staging: the CPU reads the next batch's embedding rows (from the disk when they are not
         // cached, about as long per row as the GPU takes for a token) while the GPU runs this batch. The first batch
         // is of 8 tokens, so that even a short prompt (voice mode: 20-30 tokens) has most of its rows read meanwhile;
@@ -1686,33 +1703,43 @@ int engine_run(Engine* e, const uint32_t* tokens, int n, int pos0, float tempera
             if (fetch_row(e, tokens[i], (float*)(uintptr_t)(e->staging + (uint64_t)i * rowb))) return -1;
         for (int i0 = 0, c = 0, k; i0 < n; i0 += k, c ^= 1) {
             k = PF_SIZE(i0);
-            int i1 = i0 + k, k1 = i1 < n ? PF_SIZE(i1) : 0;
-            begin(e);
-            prefill(e, e->staging + (uint64_t)c * e->pf_rows * rowb, tokens + i0, (uint32_t)k, (uint32_t)(pos0 + i0),
-                    i0 + k == n, inv_temp, seed);
-#ifdef GARLIC_SPEC
-            if (spec_active(e)) spec_prefill(e, e->staging + (uint64_t)c * e->pf_rows * rowb, (uint32_t)k, (uint32_t)(pos0 + i0));
-#endif
-            if (submit_go(e)) return -1;
+            int i1 = i0 + k, k1 = i1 < n ? PF_SIZE(i1) : 0, got = 0;
+            uint64_t stage = e->staging + (uint64_t)c * e->pf_rows * rowb;
             uint64_t next_stage = e->staging + (uint64_t)(c ^ 1) * e->pf_rows * rowb;
-            for (int i = 0; e->cpu_embed && i < k1; i++)
-                if (fetch_row(e, tokens[i1 + i], (float*)(uintptr_t)(next_stage + (uint64_t)i * rowb))) {
-                    submit_wait(e);
-                    return -1;
-                }
-            if (submit_wait(e)) return -1;
-            gpu += e->last_gpu_seconds;
+            for (uint32_t l0 = 0, l1; l0 < e->n_layers; l0 = l1) {   // the batch in parts (part_layers)
+                l1 = l0 + part_layers(e, (uint32_t)k, e->n_layers - l0);
+                begin(e);
+                prefill(e, stage, tokens + i0, (uint32_t)k, (uint32_t)(pos0 + i0), i1 == n, inv_temp, seed, l0, l1);
+#ifdef GARLIC_SPEC
+                if (l1 == e->n_layers && spec_active(e)) spec_prefill(e, stage, (uint32_t)k, (uint32_t)(pos0 + i0));
+#endif
+                if (submit_go(e)) return -1;
+                // the next batch's rows: while each part runs, its share of them (the last part, all that are left)
+                for (int want = part_rows(k1, l1, e->n_layers); e->cpu_embed && got < want; got++)
+                    if (fetch_row(e, tokens[i1 + got], (float*)(uintptr_t)(next_stage + (uint64_t)got * rowb))) {
+                        submit_wait(e);
+                        return -1;
+                    }
+                if (submit_wait(e)) return -1;
+                gpu += e->last_gpu_seconds;
+                // (a batch of a few tokens, an MTP pass's, costs more a token: not taken as the measure)
+                if (k >= PF_FIRST || e->part_tl <= 0.0) e->part_tl = e->last_gpu_seconds / ((double)k * (l1 - l0));
+                e->pf_parts++;
+                if (e->last_gpu_seconds > e->pf_longest) e->pf_longest = e->last_gpu_seconds;
+            }
         }
 #undef PF_SIZE
 #undef PF_FIRST
         e->last_gpu_seconds = e->pf_seconds = gpu;
         e->last_row = *(volatile uint32_t*)(uintptr_t)e->last;
         if (e->t27 && t27_rare(e, inv_temp, seed, inv_temp > 0.0f ? 2.9957f / inv_temp : 0.0f)) return -1;
+        e->lp_rows = e->logits, e->lp_ld = 0, e->lp_n = 1, e->lp_row[0] = e->last_row;
         *next = engine_token_of(e, e->last_row);
         return 0;
     }
-    for (int i0 = 0; i0 < n; i0 += STEPS_PER_SUBMIT) {
-        int i1 = i0 + STEPS_PER_SUBMIT < n ? i0 + STEPS_PER_SUBMIT : n;
+    for (int i0 = 0, per; i0 < n; i0 += per) {
+        per = steps_per(e);   // (part_target)
+        int i1 = i0 + per < n ? i0 + per : n;
         begin(e);
         if (e->cpu_embed)
             for (int i = i0; i < i1; i++)
@@ -1721,12 +1748,184 @@ int engine_run(Engine* e, const uint32_t* tokens, int n, int pos0, float tempera
         for (int i = i0; i < i1; i++) step(e, pos0 + i, tokens[i], (uint32_t)(i - i0), i == n - 1, inv_temp, seed);
         if (submit(e)) return -1;
         gpu += e->last_gpu_seconds;
+        e->step_s = e->last_gpu_seconds / (i1 - i0);
+        e->pf_parts++;
+        if (e->last_gpu_seconds > e->pf_longest) e->pf_longest = e->last_gpu_seconds;
     }
     e->last_gpu_seconds = gpu;
     e->last_row = *(volatile uint32_t*)(uintptr_t)e->last;
     if (e->t27 && t27_rare(e, inv_temp, seed, inv_temp > 0.0f ? 2.9957f / inv_temp : 0.0f)) return -1;
+    e->lp_rows = e->logits, e->lp_ld = 0, e->lp_n = 1, e->lp_row[0] = e->last_row;
     *next = engine_token_of(e, e->last_row);
     return 0;
+}
+
+// ---- the API's logprobs (engine.h) ---------------------------------------------------------------------------------
+// The rows of the last draw are in GPU memory, which the CPU reads uncached: a 9B row (248070 logits, ~1 MiB) read
+// from there cost ~25 ms a token on the console, the whole price of logprobs. So the GPU copies them (copy_f32, in a
+// submission of its own, once a draw) into a buffer of flexible memory that the CPU reads through its caches (a 32 MiB
+// copy from GPU memory into flexible memory: ~6.5 ms on the console), and the math runs on up to LP_THREADS threads.
+// The row is always cut into the same LP_BLOCKS blocks, put together in the same order by lp_merge (logprob.h), so the
+// numbers do not depend on how many threads did them. Without that buffer (no flexible memory to spare, a copy that
+// failed, or one that does not match the row where the checks look) the row is read where it is, as before, for the
+// rest of the reply. A test aid, read at each reply's first token: /data/garlic_lp.txt = "<threads 1-4> <copy 0|1>"
+// ("4 1" if absent).
+#define LP_THREADS LP_BLOCKS
+#define LP_FLEX_SPARE (12ull << 20)   // flexible memory left free for malloc (the 27B keeps 8-16 MiB free)
+#define LP_ROWS_MAX 4                 // engine.h lp_row
+
+typedef struct {
+    LpAcc a;
+    float piece[4096];     // the row in GPU memory: each piece of it copied here first
+} LpPart;
+
+static struct {
+    int ready;                   // the helpers and their semaphores made (or tried: helpers then 0)
+    int helpers;                 // threads besides the caller's
+    OrbisKernelSema go[LP_THREADS - 1], done;
+    LpPart part[LP_BLOCKS];      // a block each
+    const float* row;            // this token's row (in the buffer, or in GPU memory: direct)
+    uint32_t n;
+    int direct, nthreads;        // nthreads: the threads this token (thread t does blocks t, t + nthreads, ...)
+    int conf, threads, copy;     // this reply's settings (conf: read)
+    float* buf;                  // flexible memory for LP_ROWS_MAX rows, written by the GPU, read cached
+    size_t len;
+    uint64_t mark;               // e->submit_tsc of the copy's submission: buf holds the last draw's rows
+    double copy_s, math_s;       // this reply's time: copies and checks, the math
+    uint32_t draws, rows, tokens, direct_n, misses, fails;
+    int flex_mib;                // flexible memory free before the buffer (-1: not looked at)
+} lp_x;
+
+static char lp_stack[LP_THREADS - 1][64 << 10] __attribute__((aligned(64)));   // (no system RAM for them)
+
+static void lp_thread_run(int t) {
+    for (int b = t; b < LP_BLOCKS; b += lp_x.nthreads)
+        lp_block(&lp_x.part[b].a, lp_x.row, lp_x.n, b, lp_x.direct ? lp_x.part[b].piece : NULL);
+}
+
+static void* lp_helper(void* arg) {
+    int h = (int)(intptr_t)arg;
+    for (;;) {
+        if (sceKernelWaitSema(lp_x.go[h], 1, NULL)) return NULL;
+        lp_thread_run(h + 1);
+        sceKernelSignalSema(lp_x.done, 1);
+    }
+}
+
+static void lp_threads_make(void) {
+    lp_x.ready = 1;
+    if (sceKernelCreateSema(&lp_x.done, "garlic_lp_done", 1, 0, LP_THREADS, NULL)) return;
+    for (int h = 0; h < LP_THREADS - 1; h++) {
+        if (sceKernelCreateSema(&lp_x.go[h], "garlic_lp_go", 1, 0, 1, NULL)) break;
+        OrbisPthreadAttr attr;
+        OrbisPthread th;
+        scePthreadAttrInit(&attr);
+        scePthreadAttrSetstack(&attr, lp_stack[h], sizeof(lp_stack[h]));
+        if (scePthreadCreate(&th, &attr, lp_helper, (void*)(intptr_t)h, "garlic_lp")) break;
+        lp_x.helpers++;
+    }
+}
+
+static void lp_conf(void) {
+    lp_x.conf = 1, lp_x.threads = LP_THREADS, lp_x.copy = 1, lp_x.flex_mib = -1;
+    size_t sz = 0;
+    char* f = (char*)read_file("/data/garlic_lp.txt", &sz);
+    if (f) lp_conf_parse(f, sz, &lp_x.threads, &lp_x.copy);   // (its bytes, with no 0 at the end)
+    free(f);
+}
+
+static double lp_now(const Engine* e) { return (double)sceKernelReadTsc() / (double)e->tsc_freq; }
+
+// The last draw's rows copied into lp_x.buf by the GPU: 0, or -1 (then they are read where they are)
+static int lp_fetch(Engine* e, uint32_t n) {
+    uint64_t rowb = (uint64_t)n * 4, len = ((uint64_t)LP_ROWS_MAX * rowb + 0x3FFF) & ~0x3FFFull;
+    if (!lp_x.buf) {
+        size_t avail = 0;
+        ((int32_t(*)(size_t*))sceKernelAvailableFlexibleMemorySize)(&avail);
+        lp_x.flex_mib = (int)(avail >> 20);
+        void* p = NULL;
+        if (!e->k_copy || avail < len + LP_FLEX_SPARE || sceKernelMapFlexibleMemory(&p, len, 0x33, 0)) {
+            lp_x.copy = 0;   // (for the rest of this reply)
+            return -1;
+        }
+        lp_x.buf = p, lp_x.len = len;
+    }
+    // the CPU's lines of the buffer (the last rows') dropped first: it then reads what the GPU writes now
+    for (uint64_t o = 0; o < e->lp_n * rowb; o += 64) __asm__ volatile("clflush (%0)" ::"r"((char*)lp_x.buf + o) : "memory");
+    __asm__ volatile("mfence" ::: "memory");
+    double gpu = e->last_gpu_seconds;
+    begin(e);
+    for (uint32_t k = 0; k < e->lp_n; k++)
+        dispatch(e, e->k_copy, args(e, "ppu", e->lp_rows + k * e->lp_ld, (uint64_t)(uintptr_t)lp_x.buf + k * rowb, n),
+                 (n + 255) / 256, 256);
+    int r = submit(e);
+    e->last_gpu_seconds = gpu;
+    lp_x.mark = r ? 0 : e->submit_tsc;
+    if (r) lp_x.fails++;
+    else lp_x.draws++, lp_x.rows += e->lp_n;
+    return r ? -1 : 0;
+}
+
+// Whether the copy of row k matches the row in GPU memory where it is looked at (the drawn logit, both ends, and a few
+// more): a copy that missed the rows is not used
+static int lp_same(const Engine* e, int k, uint32_t n) {
+    const volatile uint32_t* g = (const volatile uint32_t*)(uintptr_t)(e->lp_rows + (uint64_t)k * e->lp_ld);
+    const uint32_t* c = (const uint32_t*)(lp_x.buf + (uint64_t)k * n);
+    uint32_t at[8] = {e->lp_row[k], 0, n - 1, n / 2, n / 3, n / 5 * 4, n / 7, n / 11 * 9};
+    for (int i = 0; i < 8; i++)
+        if (at[i] < n && g[at[i]] != c[at[i]]) return 0;
+    return 1;
+}
+
+int engine_logprobs(Engine* e, int k, uint32_t token, int top, float* logprob, uint32_t* top_ids, float* top_lps,
+                    int* n_top) {
+    // (rows on the disk, or a slot of rows swapped in and out: only those a draw could reach are ever read)
+    if (e->t27 && (e->n_groups || e->packs)) return -1;
+    if (k < 0 || (uint32_t)k >= e->lp_n || !e->lp_rows || engine_token_of(e, e->lp_row[k]) != token) return -1;
+    uint32_t n = e->t27 ? e->head_res : e->vocab;   // (the rows sample() draws from)
+    if (!lp_x.conf) lp_conf();
+    if (!lp_x.ready && lp_x.threads > 1) lp_threads_make();
+    double t0 = lp_now(e);
+    const float* row = (const float*)(uintptr_t)(e->lp_rows + (uint64_t)k * e->lp_ld);
+    int direct = 1;
+    if (lp_x.copy && e->lp_n <= LP_ROWS_MAX) {
+        int have = lp_x.buf && lp_x.mark && lp_x.mark == e->submit_tsc;   // (no submission since the copy)
+        if (!have && !(have = lp_fetch(e, n) == 0)) lp_x.copy = 0;   // (the rest of this reply: read where they are)
+        if (have && lp_same(e, k, n)) row = lp_x.buf + (uint64_t)k * n, direct = 0;
+        else if (have) lp_x.misses++, lp_x.mark = 0, lp_x.copy = 0;   // (the same)
+    }
+    double t1 = lp_now(e);
+    // the math: the LP_BLOCKS blocks shared out among this thread and the helpers, then put together in block order
+    int threads = 1 + (lp_x.threads - 1 < lp_x.helpers ? lp_x.threads - 1 : lp_x.helpers);
+    lp_x.row = row, lp_x.n = n, lp_x.direct = direct, lp_x.nthreads = threads;
+    for (int b = 0; b < LP_BLOCKS; b++) lp_begin(&lp_x.part[b].a, e->lp_row[k], top);
+    for (int i = 1; i < threads; i++) sceKernelSignalSema(lp_x.go[i - 1], 1);
+    lp_thread_run(0);
+    if (threads > 1) sceKernelWaitSema(lp_x.done, threads - 1, NULL);
+    for (int b = 1; b < LP_BLOCKS; b++) lp_merge(&lp_x.part[0].a, &lp_x.part[b].a);
+    lp_x.copy_s += t1 - t0, lp_x.math_s += lp_now(e) - t1;
+    lp_x.tokens++, lp_x.direct_n += direct;
+    uint32_t rows[LP_TOP_MAX];
+    int nt = lp_end(&lp_x.part[0].a, logprob, rows, top_lps);
+    if (nt < 0) return -1;
+    for (int i = 0; i < nt; i++) top_ids[i] = engine_token_of(e, rows[i]);
+    *n_top = nt;
+    return 0;
+}
+
+void engine_logprobs_end(Engine* e, char* line, int size) {
+    (void)e;
+    int helpers = lp_x.threads - 1 < lp_x.helpers ? lp_x.threads - 1 : lp_x.helpers;
+    snprintf(line, size, "%u worked out (%u read where they are, %u copies that did not match, %u that failed), %u "
+             "copies by the GPU (%u rows) and checks %.0f ms, math %.0f ms on %d threads: %.2f + %.2f ms a token; "
+             "flexible memory free %d MiB, buffer %u KiB",
+             lp_x.tokens, lp_x.direct_n, lp_x.misses, lp_x.fails, lp_x.draws, lp_x.rows, lp_x.copy_s * 1e3,
+             lp_x.math_s * 1e3, lp_x.tokens ? 1 + helpers : 0, lp_x.tokens ? lp_x.copy_s * 1e3 / lp_x.tokens : 0.0,
+             lp_x.tokens ? lp_x.math_s * 1e3 / lp_x.tokens : 0.0, lp_x.flex_mib, (unsigned)(lp_x.len >> 10));
+    if (lp_x.buf) sceKernelMunmap(lp_x.buf, lp_x.len);
+    lp_x.buf = NULL, lp_x.len = 0, lp_x.mark = 0, lp_x.conf = 0;
+    lp_x.copy_s = lp_x.math_s = 0;
+    lp_x.draws = lp_x.rows = lp_x.tokens = lp_x.direct_n = lp_x.misses = lp_x.fails = 0;
 }
 
 // For each matrix shape of the model, time the product kernels of shaders/prefill.h for batches of 32 and of 16
@@ -1794,14 +1993,17 @@ static void mm_tune(Engine* e) {
     }
 }
 
-// For each q4s matrix shape (and the extra shapes spec_load adds) and 1..4 tokens, time the SWAR variants
-// (4 / 8 / 16 waves per tile, split-K in 2 or 4 parts; 3 runs each, the input a fixed pattern) and keep the fastest
-// whose result matches the first one (sampled, relative difference under 1e-4). Then 8 tokens (swar8.h's variants,
-// when kernels.bin has them): the fastest that matches 4 + 4 tokens with w4, if it beats twice the best for 4 tokens;
-// none (v8 = 255: groups of up to 4 only) otherwise. One log line per shape.
+// For each q4s matrix shape (and the extra shapes spec_load adds) and 1..4 tokens, the SWAR variant (4 / 8 / 16 waves
+// per tile, split-K in 2 or 4 parts), then the 8-token one (swar8.h's variants, when kernels.bin has them; v8 = 255:
+// groups of up to 4 only). Each variant runs 3 times on a fixed input and its result is checked against the first
+// one's, w4 (sampled, relative difference under 1e-4; for 8 tokens, against 4 + 4 tokens with w4).
+// fixed (the fixed table, swar_base) and a shape it holds: only w4 and the table's variant run, and the table's is
+// kept when it matches; when it does not, or cannot run here, the shape is timed instead. Timed (no table, or a shape
+// it does not hold): every variant runs and the fastest that matches is kept; for 8 tokens, if it beats twice the
+// best for 4 tokens. One log line per shape, saying which.
 // t: the shape (rows may be the first rows of a tensor: the draft's 32K rows of lm_head), w its weights. A shape too
-// tall for the test buffers (4 or 8 rows of output in pf_a: lm_head) is timed on its first rows.
-static void swar_tune_shape(Engine* e, const Tensor* shape, uint64_t w) {
+// tall for the test buffers (4 or 8 rows of output in pf_a: lm_head) is run on its first rows.
+static void swar_tune_shape_as(Engine* e, const Tensor* shape, uint64_t w, int fixed) {
     static const char* names[5] = {"w4", "w8", "w16", "s2", "s4"};
     Tensor t = *shape;
     for (int i = 0; i < e->swar_n; i++)
@@ -1809,6 +2011,7 @@ static void swar_tune_shape(Engine* e, const Tensor* shape, uint64_t w) {
     if (e->swar_n >= (int)(sizeof(e->swar_tab) / sizeof(e->swar_tab[0])) || !e->pf_h || !e->pf_a) return;
     if ((uint64_t)4 * t.cols > pf_h_floats) return;
     if (t.fmt == 8 && !e->k_swar3[0][0]) return;
+    const SwarBase* fx = fixed ? swar_base_find(&t) : NULL;
     int ent = e->swar_n++;
     e->swar_tab[ent].rows = t.rows, e->swar_tab[ent].cols = t.cols, e->swar_tab[ent].fmt = t.fmt;
     e->swar_tab[ent].v8 = 255;
@@ -1821,17 +2024,19 @@ static void swar_tune_shape(Engine* e, const Tensor* shape, uint64_t w) {
     __asm__ volatile("sfence" ::: "memory");
     double best4 = 0;
     char line[768];
-    int o = snprintf(line, sizeof(line), "swar tune %s %ux%u%s:", t.fmt == 8 ? "q3s" : "q4s", e->swar_tab[ent].rows, t.cols,
-                     t.rows != e->swar_tab[ent].rows ? " (timed on the first rows)" : "");
+    int o = snprintf(line, sizeof(line), "swar tune %s %ux%u %s%s:", t.fmt == 8 ? "q3s" : "q4s", e->swar_tab[ent].rows,
+                     t.cols, fx ? "(fixed table)" : fixed ? "(timed: not in the fixed table)" : "(timed)",
+                     t.rows != e->swar_tab[ent].rows ? " (run on the first rows)" : "");
     for (uint32_t n = 1; n <= 4; n++) {
         static float ref[2048];
         volatile float* Y = (volatile float*)(uintptr_t)e->pf_a;
         uint64_t ny = (uint64_t)n * t.rows, stride = ny / 2048 + 1;
-        double best = 1e9;
+        double dts[5] = {-1, -1, -1, -1, -1};
+        uint8_t oks[5] = {0};
         uint32_t nsamp = 0;
-        e->swar_tab[ent].v[n - 1] = 1;
         o += snprintf(line + o, sizeof(line) - o, " n=%u", n);
         for (int v = 0; v < 5; v++) {
+            if (fx && v && v != fx->v[n - 1]) continue;   // (the fixed table: w4, the reference, and the table's)
             if (swar_split[v] > 1 && t.rows > e->yp_rows) continue;
             if (!(t.fmt == 8 ? e->k_swar3 : e->k_swar)[n - 1][v]) continue;   // (q3s has no 16-wave variant)
             begin(e);
@@ -1852,22 +2057,35 @@ static void swar_tune_shape(Engine* e, const Tensor* shape, uint64_t w) {
             if (v == 0) nsamp = c;
             int ok = c == nsamp && md <= 1e-4f * (mx > 0 ? mx : 1);
             o += snprintf(line + o, sizeof(line) - o, " %s %.3f%s", names[v], dt * 1e3, ok ? "" : " WRONG");
-            if (ok && dt < best) best = dt, e->swar_tab[ent].v[n - 1] = (uint8_t)v;
+            dts[v] = dt, oks[v] = (uint8_t)ok;
         }
-        o += snprintf(line + o, sizeof(line) - o, " -> %s;", names[e->swar_tab[ent].v[n - 1]]);
-        if (n == 4) best4 = best;
+        int p = swar_pick(fx ? fx->v[n - 1] : -1, dts, oks, 5, 1);
+        if (p < 0) {   // (the table's variant did not match w4's result, or cannot run here)
+            say("%s the fixed table's %s does not hold here: timing the shape", line, names[fx->v[n - 1]]);
+            e->swar_n = ent;
+            swar_tune_shape_as(e, shape, w, 0);
+            return;
+        }
+        e->swar_tab[ent].v[n - 1] = (uint8_t)p;
+        o += snprintf(line + o, sizeof(line) - o, " -> %s;", names[p]);
+        if (n == 4) best4 = dts[p] >= 0 && oks[p] ? dts[p] : 1e9;   // (none matched: no 4 + 4 to beat, as before)
     }
     const GpuKernel* const* k8 = t.fmt == 8 ? e->k_swar38 : e->k_swar8;
     int any8 = 0;
     for (int v = 0; v < SWAR8_NV; v++) any8 |= k8[v] != NULL;
-    if (any8 && xr == 8) {
+    if (any8 && xr == 8 && fx && fx->v8 >= SWAR8_NV) {   // (the fixed table: groups of up to 4, nothing to check)
+        o += snprintf(line + o, sizeof(line) - o, " n=8 -> 4 at a time;");
+    } else if (any8 && xr == 8) {
         static float ref[2048];
         volatile float* Y = (volatile float*)(uintptr_t)e->pf_a;
         uint64_t ny = (uint64_t)8 * t8.rows, stride = ny / 2048 + 1;
-        double best = 1e9, beat = 2 * best4 * t8.rows / t.rows;   // (two reads of 4 tokens, on t8's rows)
+        double dts[SWAR8_NV], beat = 2 * best4 * t8.rows / t.rows;   // (two reads of 4 tokens, on t8's rows)
+        uint8_t oks[SWAR8_NV] = {0};
         uint32_t nsamp = 0;
+        for (int v = 0; v < SWAR8_NV; v++) dts[v] = -1;
         o += snprintf(line + o, sizeof(line) - o, " n=8");
         for (int v = -1; v < SWAR8_NV; v++) {   // (-1: the reference, 4 + 4 tokens with w4)
+            if (v >= 0 && fx && v != fx->v8) continue;   // (the fixed table: the reference and the table's)
             if (v >= 0 && (!k8[v] || (swar8_split[v] > 1 && t8.rows > e->yp_rows))) continue;
             begin(e);
             dispatch(e, e->k_qx8, args(e, "ppppup", e->pf_h, e->x8, e->dx8, e->init8, 8 * (t.cols / 32), (uint64_t)0),
@@ -1895,13 +2113,37 @@ static void swar_tune_shape(Engine* e, const Tensor* shape, uint64_t w) {
             }
             int ok = c == nsamp && md <= 1e-4f * (mx > 0 ? mx : 1);
             o += snprintf(line + o, sizeof(line) - o, " %s %.3f%s", swar8_names[v], dt * 1e3, ok ? "" : " WRONG");
-            if (ok && dt < best) best = dt, e->swar_tab[ent].v8 = (uint8_t)v;
+            dts[v] = dt, oks[v] = (uint8_t)ok;
         }
-        if (e->swar_tab[ent].v8 < SWAR8_NV && !(best < beat)) e->swar_tab[ent].v8 = 255;
+        int p = swar_pick(fx ? fx->v8 : -1, dts, oks, SWAR8_NV, 255);
+        if (p < 0) {   // (the table's 8-token variant did not match 4 + 4, or kernels.bin lacks it)
+            say("%s the fixed table's %s does not hold here: timing the shape", line, swar8_names[fx->v8]);
+            e->swar_n = ent;
+            swar_tune_shape_as(e, shape, w, 0);
+            return;
+        }
+        if (!fx && p < SWAR8_NV && !(dts[p] < beat)) p = 255;
+        e->swar_tab[ent].v8 = (uint8_t)p;
         o += snprintf(line + o, sizeof(line) - o, " (4+4 %.3f) -> %s;", beat * 1e3,
-                      e->swar_tab[ent].v8 < SWAR8_NV ? swar8_names[e->swar_tab[ent].v8] : "4 at a time");
+                      p < SWAR8_NV ? swar8_names[p] : "4 at a time");
     }
     say("%s", line);
+}
+
+// The fixed table or the timing (swar_base_mode: /data/garlic_swar.txt, else the table on a base PS4), decided once
+// with a log line, then the shape.
+static void swar_tune_shape(Engine* e, const Tensor* shape, uint64_t w) {
+    if (!e->swar_fix) {
+        size_t fs = 0;
+        char* s = (char*)read_file("/data/garlic_swar.txt", &fs);
+        int file = s && fs && (s[0] == '0' || s[0] == '1');
+        e->swar_fix = swar_base_mode(s, s ? fs : 0, e->neo_hw) ? 1 : 2;
+        free(s);
+        say("SWAR variants: %s (%s)", e->swar_fix == 1 ? "the fixed table" : "timed at start-up",
+            file ? "/data/garlic_swar.txt" : e->neo_hw ? "Neo mode; /data/garlic_swar.txt = 1: the fixed table"
+                                                       : "a base PS4; /data/garlic_swar.txt = 0: timed at start-up");
+    }
+    swar_tune_shape_as(e, shape, w, e->swar_fix == 1);
 }
 
 static void swar_tune(Engine* e) {
@@ -2248,7 +2490,7 @@ int engine_flex_test(Engine* e) {
     size_t avail = 0;
     ((int32_t(*)(size_t*))sceKernelAvailableFlexibleMemorySize)(&avail);
     say("flex: available %u MiB; GPU memory used %u of %u MiB", (unsigned)(avail >> 20), (unsigned)(e->next >> 20),
-        (unsigned)(e->mem_size >> 20));
+        (unsigned)((e->mem_size + e->mem_msad) >> 20));
     const size_t sz = 64ull << 20;
     static const int prots[] = {0x33, 0x13};
     for (int pi = 0; pi < 2; pi++) {

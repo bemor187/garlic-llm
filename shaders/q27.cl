@@ -40,6 +40,11 @@ TERN_MVP(tmv_t13_n1_w4_r1_pg_s4, 81, 1, 4, 1, 0, 4, 1)
 TERN_MVN(tmv_t13_n6_w16_r1_c2_s4, 81, 6, 16, 1, 2, 4)
 TERN_MVN(tmv_t13_n4_w8_r1_c1_s4, 81, 4, 8, 1, 1, 4)
 #endif
+#ifdef TERN_MSAD  // and by masked sums of absolute differences, 16 tokens a pass (chat/engine_t27.inc t27_msad, where
+// the split is 1-4): the same bits per token as the kernels above with the same split
+TERN_MSAD(tmv_t13_m16_w4_s4, 16, 4, 4)
+TERN_XU(tern_xu)
+#endif
 #ifdef TERN_MVF   // float activations (had_f32): to compare with int8 at long context (/data/garlic_act.txt)
 TERN_MVF(tmv_t13_n1_w8_r1_f, 13, 81, 1, 8, 1, 16)
 TERN_MVF(tmv_t13_n2_w8_r1_f, 13, 81, 2, 8, 1, 16)
