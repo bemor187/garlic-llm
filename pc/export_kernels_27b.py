@@ -14,6 +14,10 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import export_chat  # noqa: E402
 
+# Kernels built with another LLVM machine scheduler than the rest (export_chat.export_kernels): the two-token product
+# of the 4-bit-scale layout is faster on the console with "converge", with the same bits.
+SCHED = {"tmv_t13_n2_w8_r1_x_s4": "converge"}
+
 if __name__ == "__main__":
     out = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--out=")), None)
     export_chat.OUT = Path(out) if out else HERE.parent / "chat" / "assets_27b"
@@ -25,9 +29,9 @@ if __name__ == "__main__":
         with tempfile.TemporaryDirectory() as td:
             export_chat.OUT = Path(td)
             export_chat.CLANG = export_chat.CLANG + ["-DTQ_BLOCKS=4"]
-            export_chat.export_kernels("q27")
+            export_chat.export_kernels("q27", SCHED)
             (final / "kernels32.bin").write_bytes((Path(td) / "kernels.bin").read_bytes())
         print(f"-> {final / 'kernels32.bin'} (4 cache blocks: 32K)")
     else:
-        export_chat.export_kernels("q27")
+        export_chat.export_kernels("q27", SCHED)
     (HERE.parent / "shaders" / "q27.o").unlink(missing_ok=True)

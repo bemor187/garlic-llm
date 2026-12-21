@@ -570,6 +570,7 @@ static void loading(void* user, float frac, const char* what) {
 static int dual_exec(int to);
 static void dual_set(int m);
 #endif
+static void app_quit(void);   // (Settings: Quit Garlic)
 
 static void show_error(const char* what) {
     say("fatal: %s", what);
@@ -985,7 +986,8 @@ static void sys_prime(void) {
     if (engine_run(&eng, sys_ids, sys_n, 0, 0.0f, 1, &next)) show_error(eng.error);
     pos = sys_n;
     sys_saved();
-    say("system prompt: read in %.2f s (%d tokens)%s", now() - t0, sys_n, eng.snap_n ? ", its state saved" : "");
+    say("system prompt: read in %.2f s (%d tokens; GPU %.3f s in %u submissions, the longest %.3f s)%s", now() - t0,
+        sys_n, eng.last_gpu_seconds, eng.pf_parts, eng.pf_longest, eng.snap_n ? ", its state saved" : "");
 }
 
 static void system_ahead(int tokens) {
@@ -1113,8 +1115,9 @@ static void start_turn(const char* user_text) {
     {
         if (engine_run(&eng, ids, n, pos, view.temperature, seed++, &next_token)) show_error(eng.error);
     }
-    say("prompt of %d tokens in %.2f s (GPU %.2f s), first token %u, %.2f s after the question (at position %d)", n,
-        now() - t0, eng.last_gpu_seconds, next_token, now() - think_t_ask, pos + n);
+    say("prompt of %d tokens in %.2f s (GPU %.2f s in %u submissions, the longest %.3f s; %.3f s since start-up), "
+        "first token %u, %.2f s after the question (at position %d)", n, now() - t0, eng.last_gpu_seconds, eng.pf_parts,
+        eng.pf_longest, eng.sub_longest, next_token, now() - think_t_ask, pos + n);
     view.reading = 0;
     pos += n;
     generating = 1;
@@ -2672,6 +2675,25 @@ static void model_choose(void) {
 // (no futex), so turning it on before any thread starts is safe.
 #include "settings.inc"   // (1.21) OPTIONS: Settings
 
+// The API's copies in files (api_run.inc, API_PARK_PATH): an earlier run's are removed, both models'. A test aid,
+// for both models: /data/garlic_park27.txt holds "0" (never kept there), or "1 [MiB that stay free]" instead of 1024.
+static void park_config(void) {
+    api_park_clean();
+    size_t sz;
+    char* f = (char*)read_all("/data/garlic_park27.txt", &sz);
+    if (f && sz) {
+        char b[32] = {0};
+        int on = -1, reserve = -1;
+        memcpy(b, f, sz < 31 ? sz : 31);
+        sscanf(b, "%d %d", &on, &reserve);
+        if (on == 0 || on == 1) api_park_disk = on;
+        if (reserve >= 0 && reserve <= 4 << 20) api_park_reserve = reserve;
+        say("the API's copy on the disk (/data/garlic_park27.txt): %s, %d MiB of the disk stay free",
+            api_park_disk ? "on" : "off", api_park_reserve);
+    }
+    free(f);
+}
+
 #ifndef GARLIC_27B
 static const char* app_version(void) { return GARLIC_VERSION; }   // (api_run.inc: the conversation on the disk)
 
@@ -2828,7 +2850,7 @@ static void ext_block_open(int ask) {   // the second block, if there is one: th
     if (!eng_ext_addr) eng_ext_size = 0;
 }
 
-static __attribute__((unused)) void ext_block_close(void) {   // and back, before another program starts in this one's place
+static void ext_block_close(void) {   // and back, before another program starts in this one's place, or the app ends
     if (eng_ext_size && ext_own) {
         sceKernelMunmap(eng_ext_addr, eng_ext_size);
         sceKernelReleaseDirectMemory(ext_own_off, eng_ext_size);
@@ -2944,13 +2966,42 @@ static void dual_first(int failed) {
     }
     loading((void*)tr(S_DUAL_SWITCHING), 0.0f, NULL);
     dual_exec(27);
-    ext_block_open(1);   // (the 9B goes on: the second block again, if it comes)
+    ext_block_open(set_ext);   // (the 9B goes on: the second block again, if it comes and the extra memory is on)
     say("dual: the 9B goes on; second block of direct memory: %u MiB", (unsigned)(eng_ext_size >> 20));
 }
 #endif
 #else
 static void dual_menu(void) {}
 #endif
+
+// Settings, Quit Garlic: the app ends by itself, the console's second block given back first. When the system closes
+// the app instead (the PS button's Close Application, or turning the console off with the app open), the block's
+// helper process ends with it, and on some firmwares the console then keeps the block: the next app or package
+// freezes it (issues #47, #48 and #51). The way out is the system's own, the one a program takes when another starts
+// in its place (dual_exec): "exit" in place of a program ends the app and goes back to the home screen. The model
+// waits meanwhile, as everything does while Settings are open; the screens' threads stop first, as in show_error.
+static void app_quit(void) {
+    say("quit: the app ends from Settings, second block %u MiB%s", (unsigned)(eng_ext_size >> 20),
+        eng_ext_size ? (ext_own ? " (the PS4 Pro's own) to give back" : " to give back to the console") : "");
+    loading((void*)tr(S_QUIT_ROW), 0.0f, NULL);
+    vs_stop();
+    ts_stop();
+#ifdef GARLIC_27B
+    while (a27_backing) sceKernelUsleep(2000);   // (the model's memory back from a dictation first)
+#endif
+#ifndef GARLIC_4B
+    ext_try_end();
+#endif
+    ext_block_close();
+    say("quit: the second block is given back; the app ends");
+    int r = sceSystemServiceLoadExec("exit", NULL);
+    // (it did not end: the block is back already, so closing the app with the PS button leaves nothing behind)
+    say("quit: the app did not end (0x%08x)", (unsigned)r);
+    for (;;) {
+        loading((void*)tr(S_ERROR_HINT), 0.0f, NULL);
+        sceKernelUsleep(100000);
+    }
+}
 
 int main(void) {
     __libc.threads_minus_1 = 1;
@@ -2985,10 +3036,18 @@ int main(void) {
 #endif
 #endif
     boot_report();
+    settings_read();   // (the choices kept: the extra memory's is needed now, the rest in settings_load)
     int ext_ask = 1;   // (a second block of direct memory, when the console's side has one)
 #ifndef GARLIC_4B
     ext_own = sceKernelIsNeoMode() == 1;   // (a PS4 Pro in Neo mode: the block is the program's own, ext_own_open)
-    if (!ext_own) {   // (one try: a start that ends before the GPU self-test with the block in hand makes the next one go without)
+#endif
+    int ext_off = !ext_own && !set_ext;   // (Settings, App: the extra memory off, ext_switch)
+    if (ext_off) {
+        ext_ask = 0;
+        say("second block: the extra memory is off in Settings: this start does not ask for the block");
+    }
+#ifndef GARLIC_4B
+    if (!ext_own && !ext_off) {   // (one try: a start that ends before the GPU self-test with the block in hand makes the next one go without)
         int wrote;
         ext_ask = ext_try_begin(&wrote);
         if (!ext_ask)
@@ -3100,7 +3159,7 @@ int main(void) {
 #endif
     if (engine_init(&eng, eng_assets, loading, (void*)tr(S_LOADING_MODEL))) show_error(eng.error);
     say("language model ready; GPU memory used %u of %u MiB; context cache %s, %u tokens (%u while voice mode "
-        "borrows %u MiB)", (unsigned)(eng.next >> 20), (unsigned)(eng.mem_size >> 20),
+        "borrows %u MiB)", (unsigned)(eng.next >> 20), (unsigned)((eng.mem_size + eng.mem_msad) >> 20),
         eng.tq ? "TurboQuant 4-bit" : "fp16 k + int8 v", eng.max_seq, eng.lend_ctx, (unsigned)(eng.kv_split >> 20));
 #ifdef GARLIC_27B
     say("27B mode: no voice; %s; MTP head %s; GPU memory free %u MiB",
@@ -3109,7 +3168,8 @@ int main(void) {
         spec_active(&eng) ? "on" : "off", (unsigned)((eng.mem_size - eng.next) >> 20));
 #else
     if (t3_init(&eng, ASSETS) == 0) {   // text to speech, first half (Chatterbox T3)
-        say("T3 ready; GPU memory used %u of %u MiB", (unsigned)(eng.next >> 20), (unsigned)(eng.mem_size >> 20));
+        say("T3 ready; GPU memory used %u of %u MiB", (unsigned)(eng.next >> 20),
+            (unsigned)((eng.mem_size + eng.mem_msad) >> 20));
     } else {
         say("T3 not loaded: %s", eng.error);
     }
@@ -3120,7 +3180,7 @@ int main(void) {
     size_t flex0 = 0;   // system memory left (the 9B's dictation weights live there; Python borrows them)
     ((int32_t(*)(size_t*))sceKernelAvailableFlexibleMemorySize)(&flex0);
     say("GPU memory used: %u of %u MiB; system RAM free: %u MiB", (unsigned)(eng.next >> 20),
-        (unsigned)(eng.mem_size >> 20), (unsigned)(flex0 >> 20));
+        (unsigned)((eng.mem_size + eng.mem_msad) >> 20), (unsigned)(flex0 >> 20));
 #if defined(GARLIC_SPEC) && !defined(GARLIC_27B)   // (the 27B's head came with the model: the line above)
     if (spec_init(&eng, eng_assets) == 0) spec_lend();   // (before the start-up tests: they use it)
     else say("spec: no MTP head (mtp.idx, the q4s model or a kernel missing)");
@@ -3148,6 +3208,7 @@ int main(void) {
     conv_config();
     conv_test();   // (a test aid: only with /data/garlic_convtest.txt)
 #endif
+    park_config();
     // (1.22) the system prompt read now, its state saved: every new conversation starts from it
     {
         size_t ss;
@@ -3165,8 +3226,8 @@ int main(void) {
     size_t flex2 = 0;
     ((int32_t(*)(size_t*))sceKernelAvailableFlexibleMemorySize)(&flex2);
     say("ready: GPU memory used %u of %u MiB; system RAM free %u MiB; context %u (%u while voice mode borrows %u MiB); "
-        "system prompt state %s (%u MiB%s)", (unsigned)(eng.next >> 20), (unsigned)(eng.mem_size >> 20),
-        (unsigned)(flex2 >> 20), eng.max_seq, eng.lend_ctx, (unsigned)(eng.kv_split >> 20),
+        "system prompt state %s (%u MiB%s)", (unsigned)(eng.next >> 20),
+        (unsigned)((eng.mem_size + eng.mem_msad) >> 20), (unsigned)(flex2 >> 20), eng.max_seq, eng.lend_ctx, (unsigned)(eng.kv_split >> 20),
         eng.snap_n ? "saved" : "not saved", (unsigned)(eng.snap_cap >> 20),
         eng.snap_floor ? ", in the context's last 8K" : "");
 #ifdef GARLIC_27B

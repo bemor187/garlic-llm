@@ -6,6 +6,8 @@
 
 #include "conv_disk.h"
 
+#define ENGINE_PARK_SLOTS 2   // states written out by the caller at once (engine_park_runs)
+
 // Speculative decoding with the MTP head (engine_spec.inc): the 9B app only. Not the 4B (its own MTP head is not
 // converted), nor the 27B mode (GARLIC_27B: Ternary Bonsai 2.5 27B, engine_t27.inc). Without mtp.idx or the q4s model
 // it stays off (spec_init fails).
@@ -171,6 +173,11 @@ typedef struct {
     // the token id of each row (NULL: rows are ids). The sampled index is a row; engine_run returns the id.
     uint32_t* ids;
     uint32_t last_row;      // the row engine_run drew last (its token: engine_token_of)
+    // The logits rows the last draw came from (engine_logprobs): lp_n rows lp_ld bytes apart from lp_rows (GPU memory),
+    // row i drew lp_row[i]. engine_run: its logits, one row; engine_spec_step: the verification's rows of the tokens
+    // it kept and of the one it drew after them.
+    uint64_t lp_rows, lp_ld;
+    uint32_t lp_n, lp_row[4];
     int cpu_embed;          // input embedding rows stay in the file (fmt 4); the CPU reads each token's row
     int fd;                 // the weights file, kept open for those rows
     uint8_t* row_cache;     // direct-mapped cache of embedding rows
@@ -186,6 +193,7 @@ typedef struct {
     // GPU-visible memory (Garlic): command buffer, kernel arguments, code, model, caches, activations
     uint8_t* mem;
     uint64_t mem_size, next;
+    uint64_t mem_msad;   // what TERN_MSAD took from the block's top (t27_msad_alloc): mem_size + mem_msad = the block
     uint32_t* dcb;
     uint32_t ndw, dcb_cap;
     uint8_t* kargs;
@@ -229,6 +237,9 @@ typedef struct {
     uint32_t park_floor;
     int park_n;                   // positions the parked state stands for (0: none)
     int park_carry;               // the MTP head's carry is in it
+    // The same state written out by the caller (engine_park_runs: the API keeps copies in files), per slot: the
+    // positions it stands for while nothing writes before them (0: none), and whether it has the carry
+    int park_out_n[ENGINE_PARK_SLOTS], park_out_carry[ENGINE_PARK_SLOTS];
     // The prompt in batches of up to PF_ROWS tokens (shaders/prefill.h): row buffers for the residual (pf_x),
     // its norm (pf_xn), the projections (pf_a: DeltaNet input, q|k|v|gate or gate|up) and their products (pf_h:
     // attention or delta-rule output, SiLU(gate) * up)
@@ -236,6 +247,11 @@ typedef struct {
     uint64_t pf_x, pf_xn, pf_a, pf_h;
     const GpuKernel *k_mm4r, *k_mm3r, *k_rmsr, *k_silur, *k_sigr, *k_convr, *k_deltar;
     double pf_seconds;            // GPU time of the last batched prompt (diagnostics)
+    // How long a submission may run (engine.c part_layers): the GPU seconds per token and layer of the prompt's last
+    // part and per token of the last steps submitted together; the last prompt's submissions and its longest one
+    double part_tl, step_s, pf_longest;
+    uint32_t pf_parts;
+    double sub_longest;           // the longest submission since start-up, in seconds (diagnostics)
     uint64_t submit_tsc;          // when the last submission went to the GPU (submit_go)
     // the fastest product kernel for each matrix shape, timed at start-up (engine.c mm_tune): [0] for batches of
     // more than 16 tokens, [1] for up to 16; r = tokens per group of that kernel
@@ -251,7 +267,7 @@ typedef struct {
     uint64_t bsum;                               // block sums of the current matrix-vector input
     // SWAR int4 x int8 products ("q4s", fmt 6; shaders/spec.h): the activations in int8 per block of 32 (x8, dx,
     // init) for up to PF_ROWS rows, the split-K partial sums, and per matrix shape and number of tokens (1..4, and
-    // 8: v8) the fastest kernel variant (swar_tune at start-up; engine_swar.inc)
+    // 8: v8) the kernel variant: the fixed table's, or the fastest (swar_tune at start-up; engine_swar.inc)
     int swar;
     const GpuKernel *k_qx8, *k_sumsplit, *k_swar[4][5], *k_swar3[4][5];   // q4s (fmt 6), q3s (fmt 8)
     // 8 tokens a read (shaders/swar8.h); NULL: not in kernels.bin, or /data/garlic_lotes.txt = 0
@@ -260,6 +276,7 @@ typedef struct {
     uint64_t yp_rows;                            // the largest rows x 4 tokens x 4 parts the partial sums take
     struct { uint32_t rows, cols, fmt; uint8_t v[4], v8; } swar_tab[24];   // (v8 255: no groups of 8)
     int swar_n;
+    int swar_fix;   // (0: not decided yet; 1: the variants of swar_base, the fixed table; 2: timed at start-up)
     // Ternary Bonsai 2.5 27B (model.idx "PMT5", engine_t27.inc): ternary matrices (fmt 9) on a rotated input, the
     // embedding rows on the disk (fmt 10), lm_head's rare rows on the disk with one probe row per group of them
     int t27;
@@ -293,6 +310,15 @@ typedef struct {
     // block a chunk ([1], split 3-6); NULL (an older kernels.bin, or /data/garlic_lotes.txt = 0: tl4m_off): 3 at a time
     const GpuKernel* k_tl4m[2];
     int tl4m_off;
+    // and by masked sums of absolute differences, 16 tokens a pass (TERN_MSAD, engine_t27.inc t27_msad): by default
+    // where the split is 1-4 (on a PS4 Pro nowhere, where it has not run yet); /data/garlic_msad.txt = a list of splits only those (tl4ms_splits bit s = split s),
+    // anything else in it nowhere (tl4ms_said: what it says, for the log); the activations relaid for it (xu27,
+    // dxu27) and its split parts (ypm27), from the top of the engine's block when they fit there (t27_msad_alloc);
+    // NULL / 0 without the splits, the kernels or the room
+    const GpuKernel *k_tl4ms, *k_xu;
+    uint32_t tl4ms_splits;
+    char tl4ms_said[32];
+    uint64_t xu27, dxu27, ypm27;
     uint32_t tl4_waves, tl4_rpl, sign_bits_off[4];
     uint64_t q8, qdx, qxs, tl4_pat, had_bits, yp27;
     // float activations instead of int8 in some products (/data/garlic_act.txt; to find what the long context loses):
@@ -422,6 +448,16 @@ uint32_t engine_token_of(const Engine* e, uint32_t row);
 // done or nothing to do (no slot, already that pack), -1 on error.
 int engine_lm_pack(Engine* e, int code);
 int32_t engine_row_of(const Engine* e, uint32_t token);
+// The API's logprobs: the log-probability of token, drawn from row k of the last draw (engine_run: k 0;
+// engine_spec_step: k 0 .. *n_out, out[k] and then next), and the top (0 .. 20) most likely tokens with theirs, most
+// likely first. The model's own distribution: log softmax at temperature 1 over its whole vocabulary, before min-p
+// (chat/logprob.h); it reads the row out of GPU memory (about 1 MiB). 0, or -1 when there is no exact number: the
+// 27B with lm_head's rare rows on the disk (no second block of GPU memory: the sum over them is not known), no such
+// row, or another token drawn there.
+int engine_logprobs(Engine* e, int k, uint32_t token, int top, float* logprob, uint32_t* top_ids, float* top_lps,
+                    int* n_top);
+// The end of a reply's logprobs: what they cost (a line for the log) and the memory they took given back
+void engine_logprobs_end(Engine* e, char* line, int size);
 // Forget the conversation: clears the Gated DeltaNet states (the KV cache is simply overwritten from position 0).
 void engine_reset(Engine* e);
 // The Gated DeltaNet states saved to GPU memory at buf (engine_state_size bytes; save 1) or put back from it
@@ -445,6 +481,13 @@ int engine_park_room(const Engine* e, int n, uint32_t* reach);
 uint64_t engine_park_bytes(const Engine* e);
 int engine_park_save(Engine* e, int n);
 int engine_park_load(Engine* e);
+// The same state read by the CPU where it lives, for a copy kept elsewhere (ENGINE_PARK_OUT: run(io, ...) gets
+// every run of its memory, after positions [0, n) were read), written back there (ENGINE_PARK_IN: run fills each run;
+// refused, before anything is written, unless the slot's last ENGINE_PARK_OUT was of n positions with the same carry
+// and nothing has written a position before n since), or only counted (ENGINE_PARK_COUNT). Always the same runs in the
+// same order. 0, or -1 (refused, or a run said so: after ENGINE_PARK_IN the state is then not to be used).
+enum { ENGINE_PARK_IN, ENGINE_PARK_OUT, ENGINE_PARK_COUNT };
+int engine_park_runs(Engine* e, int slot, int n, int how, ConvRunFn run, void* io);
 // Positions [pos0, pos0 + n) of the cache are about to be written (engine_run, the MTP head's verification): drops
 // the saved and the parked states if they overwrite them, and S3Gen's weights kept in kv_hi if they reach it
 void engine_kv_touch(Engine* e, int pos0, int n);

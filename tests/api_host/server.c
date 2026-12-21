@@ -42,7 +42,8 @@ static struct {
     } asr;
     uint64_t pin_cap;                // (no second saved state here: engine_pin_* below)
     int pin_n;
-} eng = {1, 16384, 16384, 0, 0, "", {0, 1 << 20}, 0, 0};
+    int park_out_n[2];               // (no copies in files here: engine_park_runs below)
+} eng = {1, 16384, 16384, 0, 0, "", {0, 1 << 20}, 0, 0, {0, 0}};
 static Tokenizer tok;
 static int api_snap_n, pos, need_close, hist_n, hist_done, thinking, think_turn, sys_pre;
 static unsigned seed = 1;
@@ -129,6 +130,17 @@ static int engine_pin_load(void* e) {
     return -1;
 }
 static void engine_pin_drop(void* e) { (void)e; }
+// The copies in files (api_run.inc, API_PARK_PATH) are the console engine's too: refused (engine_park_runs gives
+// nothing to write, so no file is ever made). API_PARK_FREE says the room is not known, as on the console, where the
+// files are written all the same; here the engine's refusal is what keeps them out.
+enum { ENGINE_PARK_IN, ENGINE_PARK_OUT, ENGINE_PARK_COUNT };
+static int engine_park_runs(void* e, int slot, int n, int how, ConvRunFn run, void* io) {
+    (void)e, (void)slot, (void)n, (void)how, (void)run, (void)io;
+    return -1;
+}
+#define API_PARK_PATH "build/api_server_park"
+#define API_PARK_OTHER "build/api_server_other"
+#define API_PARK_FREE(path) ((void)(path), -1ll)
 static uint32_t engine_conv_pos_bytes(const void* e) {
     (void)e;
     return 0;
@@ -243,6 +255,21 @@ static int api_chat_step(int produced) {
 }
 static void api_chat_end(void) { say("job: %d steps in %.2f s", steps, now() - job_t0); }
 static void ui_free_caches(void) {}   // (ui.c's: the modal screens' copies; none here)
+
+// the request's logprobs: the token drawn at -0.1, then the ids after it, less and less likely
+static int engine_logprobs(void* e, int k, uint32_t token, int top, float* logprob, uint32_t* top_ids, float* top_lps,
+                           int* n_top) {
+    (void)e;
+    (void)k;
+    *logprob = -0.1f;
+    for (int i = 0; i < top; i++) top_ids[i] = token + (uint32_t)i, top_lps[i] = i ? -3.0f - (float)i : -0.1f;
+    *n_top = top;
+    return 0;
+}
+static void engine_logprobs_end(void* e, char* line, int size) {
+    (void)e;
+    snprintf(line, size, "mock");
+}
 
 #include "api_run.inc"
 
@@ -417,6 +444,7 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+    api_park_clean();   // (as main.c at the start)
     char path[512];
     size_t size = 0;
     snprintf(path, sizeof(path), "%s/tokenizer.bin", assets);

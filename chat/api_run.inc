@@ -29,11 +29,29 @@
 // their cache by position, so they need no copy. Anything else that runs the model or uses that memory (the chat,
 // dictation, voice, Python) sets api_snap_n to 0.
 //
-// The 27B has no dictation memory: its copy is the engine's parked state (engine_park_save), at the top of the context
-// cache, and it holds the windowed layers' rings too (the reply after the copy's place overwrites them). It lasts
-// while nothing writes before it or past its floor (16384 positions with the 32K cache: the copy is larger than the
-// cache's last block); the engine drops it then, and the next request reads its prompt whole. Every piece of a
-// prompt is read with the same seed, so a reply with a seed does not depend on where the reading began.
+// Two copies, so that no run of requests reads more than with one: the question's (api_snap_n), kept where a
+// request's turn is not a tool call's or where its prompt began with neither copy, as before 1.23; and the tip's
+// (api_tip_n), kept at every turn of a run of tool calls that went on from a copy. The tip's ids begin with the
+// question's (api_snap_ids holds both). The run's next request reads only its last call and results, from the tip; a
+// new question (the template drops the run's reasoning, so its prompt leaves the run at the question's turn), or a
+// step the client changed, reads from the question's copy. The 9B keeps the question's copy in the dictation's work
+// memory, as before 1.23, and the tip's there too when both fit (they do not on the console: one copy takes 50 of its
+// 55 MiB); else the tip's goes to a file, as the 27B's past the park's floor (below), so that the question's copy never
+// leaves memory.
+//
+// The 27B has no dictation memory: a copy is the engine's parked state (engine_park_save), at the top of the context
+// cache, with the windowed layers' rings too (the reply after the copy's place overwrites them). It lasts while
+// nothing writes before it or past its floor (16384 positions with the 32K cache: the copy is larger than the cache's
+// last block); the engine drops it then. The park holds one copy: when a run's first tip takes it, the question's copy
+// goes to a file first (API_PARK_PATH "q", about 59 MiB, once per question), read where the state lives just after it
+// was put back (engine_park_runs). A copy past the floor, or with a cache that has no park (16K, 8K), goes to a file
+// too ("t" for a tip). A file is written only when the reading it saves takes longer than writing and reading it back
+// (api_park_worth, with the times measured as the app goes), and not where the disk says it has no room (the
+// console's does not say: there it is written all the same, as the 9B's conversation files are). It is checked
+// by its CRC-32 and by a key that names that save, and stands while nothing writes a position before it; otherwise
+// the prompt is read from the other copy, or whole. The files (both models') are removed when the app starts. The
+// 27B reads every piece of a prompt with the same seed, so a reply with a seed does not depend on where the reading
+// began.
 //
 // The 9B with a second block of GPU memory keeps a second state (engine_pin_save, a buffer of its own in the engine's
 // block): the state where the prompt's first system message ends -- with tools, the message that holds them. An
@@ -62,6 +80,46 @@
 static uint32_t api_ids[API_IDS];        // the prompt of a job
 static uint32_t api_snap_ids[API_IDS];   // the ids the saved state stands for (api_snap_n of them, main.c)
 static int api_sys_end;                  // where the prompt's first system message ends (api_prompt; 0: it has none)
+static int api_tip_n;                    // the tip's copy: its positions (0: none; it counts only with api_snap_n)
+#ifdef GARLIC_27B
+#ifndef API_PARK_PATH
+#define API_PARK_PATH "/data/garlic_park27"   // its files: ...q (the question's copy), ...t (a tip's)
+#endif
+#ifndef API_PARK_OTHER
+#define API_PARK_OTHER "/data/garlic_park9"   // (the other model's files: the package with both models)
+#endif
+#define API_TOK_FIRST (1.0 / 30)         // s per token of a prompt read, until measured
+#else
+#ifndef API_PARK_PATH
+#define API_PARK_PATH "/data/garlic_park9"    // its file: ...t (a tip's; the question's copy stays in memory)
+#endif
+#ifndef API_PARK_OTHER
+#define API_PARK_OTHER "/data/garlic_park27"
+#endif
+#define API_TOK_FIRST (1.0 / 80)
+#endif
+#ifndef API_PARK_FREE
+#define API_PARK_FREE(path) conv_free_at(path)
+#endif
+#define API_PARK_STEP 128                // tokens a file must save at least: a tip's (the run's next step reads them)
+#define API_PARK_ALONE 1024              // ... a question's that is not in a run (a next request may never come)
+#define API_PARK_FIRST 1.0               // s to write a copy, or to read it back, until measured
+#define API_COST_N 4                     // measures of each that count (the least of them)
+static int api_park_disk = 1;            // main.c: /data/garlic_park27.txt "0" turns the files off
+static int api_park_reserve = 1024;      // MiB of the disk that stay free whatever is kept
+enum { API_IN_PARK, API_IN_FILE };       // (API_IN_PARK: in memory, the 27B's park or the 9B's work memory)
+static int api_q_where, api_t_where;     // where the question's copy and the tip's are
+static uint64_t api_park_key[2];         // each file's last save (conv_blob_save): the question's, the tip's
+static unsigned api_park_saves;
+// What a file costs and what it saves, as measured since the app started: seconds to write a copy and to read it back
+// (the least of the last API_COST_N measures, so that one slow moment of the disk does not turn the files off for the
+// rest of the session), and per token of a prompt read (the last measure)
+typedef struct {
+    double s[API_COST_N];
+    int n;
+} ApiCost;
+static ApiCost api_park_save, api_park_load;
+static double api_tok_s = API_TOK_FIRST;
 #ifndef GARLIC_27B
 #define API_PIN_MIN 256                  // the shortest instructions worth a state of their own
 static uint32_t api_pin_ids[API_IDS];    // the ids the second state stands for
@@ -165,19 +223,190 @@ static int api_send_event(int fd, const char* json) {
     return r;
 }
 
+// ---- logprobs (the request's logprobs and top_logprobs) -----------------------------------------------------------
+// Each token of the answer, as it is written, gets its log-probability and the top_logprobs most likely tokens from
+// the engine (engine_logprobs: the logits row it was drawn from, read out of GPU memory, so only when asked). They are
+// kept with where the token's bytes are in the reply's text, and go out with that text: in a stream, with the piece
+// that completes them; in a whole reply, those of its content. The reasoning's tokens have none. When the engine has
+// no exact number (the 27B without a second block of GPU memory) the reply says "logprobs": null.
+typedef struct {
+    uint32_t token, start, end;   // the token, and its bytes in the reply's text: [start, end)
+    float logprob;
+} ApiLp;
+static struct {
+    int on, top, failed, stream;
+    ApiLp* e;               // the answer's tokens so far (n of them, room for cap); top alternatives each in alt_*
+    uint32_t* alt_id;
+    float* alt_lp;
+    int n, cap, sent;       // sent: the first ones, already streamed (or left out: not content)
+    const Sb* text;         // the reply's text
+    size_t base;            // a stream: where in the text the first byte still to be sent (pend's) is
+    int at_call;            // a stream: the piece being sent is the text before a tool call (api_lp_json's cut)
+    int counted;            // the tokens noted outside a tool call (a call's are not listed): what the cap counts
+    int noted, listed;      // the tokens worked out, and those written in the reply (n restarts in a stream)
+    double secs;            // time spent in engine_logprobs
+    int ended;              // engine_logprobs_end called: the engine's memory for them given back, its line in eng_line
+    char eng_line[400];
+} api_lp;
+
+// The engine done with the reply's logprobs, once the last token is drawn: its memory for them given back before the
+// reply is put together (a whole reply's JSON can take MiBs), its line kept for api_lp_report
+static void api_lp_engine_end(void) {
+    if (!api_lp.on || api_lp.ended) return;
+    api_lp.ended = 1;
+    engine_logprobs_end(&eng, api_lp.eng_line, sizeof(api_lp.eng_line));
+}
+
+// The reply's logprobs in the log, at its end: how many, and what they cost
+static void api_lp_report(void) {
+    if (!api_lp.on) return;
+    api_lp_engine_end();   // (if not yet)
+    if (api_lp.noted)
+        say("api: logprobs of %d tokens, %d listed, in %.0f ms (%.2f ms a token); engine: %s", api_lp.noted,
+            api_lp.listed, api_lp.secs * 1e3, api_lp.secs * 1e3 / api_lp.noted, api_lp.eng_line);
+}
+
+static void api_lp_begin(const ChatRequest* cr, const Sb* text) {
+    memset(&api_lp, 0, sizeof(api_lp));
+    api_lp.on = cr->logprobs;
+    api_lp.top = cr->top_logprobs;
+    api_lp.stream = cr->stream;
+    api_lp.text = text;
+    api_lp.base = text->n;   // (a reply that begins with the call tool_choice asked for: its text is not streamed)
+}
+
+static void api_lp_free(void) {
+    free(api_lp.e);
+    free(api_lp.alt_id);
+    free(api_lp.alt_lp);
+    api_lp.e = NULL, api_lp.alt_id = NULL, api_lp.alt_lp = NULL;
+}
+
+// Token t of the answer, drawn from row k of the engine's last draw, whose bytes go to [start, end) of the text
+// (in_call: inside a tool call)
+static void api_lp_note(uint32_t t, int k, size_t start, size_t end, int in_call) {
+    if (!api_lp.on || api_lp.failed) return;
+    int top = api_lp.top;
+    if (!api_lp.stream && !in_call && (size_t)(++api_lp.counted) * (100 + 60 * (size_t)top) > API_LP_MAX_JSON) {
+        api_lp.failed = 1;   // (their JSON, and its copy in the reply, would take too much memory)
+        say("api: logprobs: a whole reply of over %d tokens with top_logprobs %d (over %d MiB); the reply has none "
+            "(a stream has no such limit)", api_lp.counted - 1, top, API_LP_MAX_JSON >> 20);
+        api_lp_free();
+        return;
+    }
+    if (api_lp.n == api_lp.cap && api_lp.sent > 0) {   // a stream: the entries sent make room
+        int keep = api_lp.n - api_lp.sent;
+        memmove(api_lp.e, api_lp.e + api_lp.sent, (size_t)keep * sizeof(ApiLp));
+        if (top) {
+            memmove(api_lp.alt_id, api_lp.alt_id + (size_t)api_lp.sent * top, (size_t)keep * top * sizeof(uint32_t));
+            memmove(api_lp.alt_lp, api_lp.alt_lp + (size_t)api_lp.sent * top, (size_t)keep * top * sizeof(float));
+        }
+        api_lp.n = keep, api_lp.sent = 0;
+    }
+    if (api_lp.n == api_lp.cap) {
+        int cap = api_lp.cap ? api_lp.cap * 2 : 256;
+        ApiLp* e = realloc(api_lp.e, (size_t)cap * sizeof(ApiLp));
+        if (e) api_lp.e = e;
+        uint32_t* ai = e && top ? realloc(api_lp.alt_id, (size_t)cap * top * sizeof(uint32_t)) : NULL;
+        if (ai) api_lp.alt_id = ai;
+        float* al = ai ? realloc(api_lp.alt_lp, (size_t)cap * top * sizeof(float)) : NULL;
+        if (al) api_lp.alt_lp = al;
+        if (!e || (top && !al)) {
+            api_lp.failed = 1;
+            say("api: logprobs: out of memory after %d tokens; the reply has none", api_lp.n);
+            return;
+        }
+        api_lp.cap = cap;
+    }
+    ApiLp* x = &api_lp.e[api_lp.n];
+    uint32_t ids[API_TOP_LOGPROBS];
+    float lps[API_TOP_LOGPROBS];
+    int nt = 0;
+    double t0 = now();
+    int r = engine_logprobs(&eng, k, t, top, &x->logprob, ids, lps, &nt);
+    api_lp.secs += now() - t0;
+    if (r || nt != (top < API_TOP_LOGPROBS ? top : API_TOP_LOGPROBS)) {
+        api_lp.failed = 1;
+        say("api: logprobs: no exact number for token %u (row %d of the last draw); the reply has none", t, k);
+        return;
+    }
+    x->token = t, x->start = (uint32_t)start, x->end = (uint32_t)end;
+    for (int i = 0; i < nt; i++) api_lp.alt_id[(size_t)api_lp.n * top + i] = ids[i], api_lp.alt_lp[(size_t)api_lp.n * top + i] = lps[i];
+    api_lp.n++, api_lp.noted++;
+}
+
+// A token's text for the logprobs: its bytes, the tool tags and the turn's and reasoning's tags as they are written
+// (another special token: none)
+static int api_lp_piece(uint32_t id, const uint8_t** b) {
+    const char* s = id == TOOL_CALL ? "<tool_call>" : id == TOOL_CALL_END ? "</tool_call>" : id == IM_END ? "<|im_end|>"
+                  : id == IM_START ? "<|im_start|>" : id == THINK ? "<think>" : id == THINK_END ? "</think>" : NULL;
+    if (s) {
+        *b = (const uint8_t*)s;
+        return (int)strlen(s);
+    }
+    int nb = tok_piece(&tok, id, b);
+    if (nb > 0 && *b) return nb;
+    *b = (const uint8_t*)"";
+    return 0;
+}
+
+// The entries, joined with commas, of the tokens (from the first not sent yet) whose bytes end in [from, to] of the
+// text (a token cut by a piece goes with the piece that ends it); those that end before from are left out (text that
+// was not sent: the blank before a tool call). at_call: the text ends at a tool call, so a token that begins before
+// to goes too, whole, though its last bytes are the blank that the content leaves out (".\n\n"
+// before the call).
+static void api_lp_json(Sb* out, size_t from, size_t to, int at_call) {
+    const Sb* text = api_lp.text;
+    int top = api_lp.top, any = 0;
+    for (; api_lp.sent < api_lp.n; api_lp.sent++) {
+        const ApiLp* x = &api_lp.e[api_lp.sent];
+        if (x->end < from || (x->end == from && x->start < from)) continue;
+        if (x->end > to && !(at_call && x->start < to)) break;
+        ApiLpToken tk = {(const uint8_t*)text->p + x->start, (int)(x->end - x->start), x->logprob}, alt[API_TOP_LOGPROBS];
+        Sb ab;   // (the alternatives' bytes, copied: a token's piece may sit in a buffer that the next one reuses)
+        sb_init(&ab);
+        size_t at[API_TOP_LOGPROBS];
+        for (int i = 0; i < top; i++) {
+            size_t j = (size_t)api_lp.sent * top + i;
+            const uint8_t* b;
+            alt[i].nb = api_lp_piece(api_lp.alt_id[j], &b);
+            at[i] = ab.n;
+            sb_add(&ab, (const char*)b, (size_t)alt[i].nb);
+            alt[i].logprob = api_lp.alt_lp[j];
+        }
+        for (int i = 0; i < top; i++) alt[i].bytes = (const uint8_t*)(ab.p ? ab.p : "") + at[i];
+        if (any) sb_str(out, ",");
+        if (ab.oom) out->oom = 1;
+        else api_json_logprob(out, &tk, alt, top);
+        sb_free(&ab);
+        any = 1, api_lp.listed++;
+        if (!api_lp.stream && out->n > API_LP_MAX_JSON) out->oom = 1;   // (a whole reply: null instead)
+    }
+}
+
 // The first `upto` bytes of pend that are whole characters as one event (reasoning or answer), taken out of pend;
 // -1 if the client went away.
 static int api_stream_piece(int fd, const char* id, const char* model, long long created, Sb* pend, size_t upto,
                             int reasoning) {
-    if (!upto) return 0;
+    // (at a tool call, a piece with no text left still takes the entry of a token that began in the text sent before
+    // and ends in the blank left out: ".\n\n")
+    int lp_tail = !reasoning && api_lp.at_call && api_lp.on && !api_lp.failed && api_lp.sent < api_lp.n &&
+                  api_lp.e[api_lp.sent].start < api_lp.base;
+    if (!upto && !lp_tail) return 0;
     size_t whole = api_utf8_whole((const uint8_t*)pend->p, upto);
-    if (!whole) return 0;
-    Sb ev;
+    if (!whole && !lp_tail) return 0;
+    Sb ev, lp;
     sb_init(&ev);
+    sb_init(&lp);
+    if (!reasoning && api_lp.on && !api_lp.failed) {   // (the answer's tokens that this piece completes)
+        api_lp_json(&lp, api_lp.base, api_lp.base + whole, api_lp.at_call);
+        api_lp.base += whole;
+    }
     if (reasoning) api_json_chunk(&ev, id, model, created, NULL, pend->p, whole, "", 0, NULL);
-    else api_json_chunk(&ev, id, model, created, NULL, "", 0, pend->p, whole, NULL);
-    int r = ev.p && !ev.oom ? api_send_event(fd, ev.p) : -1;
+    else api_json_chunk_lp(&ev, id, model, created, NULL, "", 0, pend->p, whole, NULL, lp.p, lp.oom ? 0 : lp.n);
+    int r = ev.p && !ev.oom && !lp.oom ? api_send_event(fd, ev.p) : -1;
     sb_free(&ev);
+    sb_free(&lp);
     memmove(pend->p, pend->p + whole, pend->n - whole);
     pend->n -= whole;
     pend->p[pend->n] = 0;
@@ -376,6 +605,7 @@ static int api_can_snap(int head) {
 // Reads ids[from, to) of the prompt in pieces of API_CHUNK, the last one drawing next_token at temperature temp.
 // Returns 0, 1 if the client left or Circle stopped it (between pieces), or -1 on an engine error.
 static int api_read(int fd, int from, int to, float temp) {
+    double t0 = now();
     for (int at = from; at < to; at += API_CHUNK) {
         if (at > from && (api_client_gone(fd) || api_chat_step(0))) return 1;
         int k = to - at < API_CHUNK ? to - at : API_CHUNK;
@@ -386,22 +616,162 @@ static int api_read(int fd, int from, int to, float temp) {
 #endif
         if (engine_run(&eng, api_ids + at, k, at, temp, sd, &next_token)) return -1;
     }
+    double s = now() - t0;
+    if (to - from >= API_CHUNK && s > 0) api_tok_s = s / (to - from);   // (what a file saves: api_park_worth)
     return 0;
 }
 
-// The state after ids[0, head) saved for the next request.
-static void api_snap_save(int head) {
-#ifdef GARLIC_27B
-    if (engine_park_save(&eng, head)) {
-#else
-    if (engine_state_copy(&eng, eng.asr.ws_begin, 1)) {
+// ---- the copies in files -----------------------------------------------------------------------------------------
+static void api_cost_add(ApiCost* c, double s) { c->s[c->n++ % API_COST_N] = s; }
+static double api_cost(const ApiCost* c) {
+    double least = c->n ? c->s[0] : API_PARK_FIRST;
+    for (int i = 1; i < c->n && i < API_COST_N; i++)
+        if (c->s[i] < least) least = c->s[i];
+    return least;
+}
+
+typedef struct {
+    int slot, n, how;
+} ApiPark;
+
+static int api_park_runs(void* user, int act, ConvRunFn run, void* arg) {
+    const ApiPark* p = user;
+    return engine_park_runs(&eng, p->slot, p->n, act ? p->how : ENGINE_PARK_COUNT, run, arg);
+}
+
+static void api_park_path(int slot, char* path, size_t size) {
+    snprintf(path, size, "%s%c", API_PARK_PATH, slot ? 't' : 'q');
+}
+
+// The files of an earlier run of the app, this model's or the other's (main.c, at the start): never read again
+static void api_park_clean(void) {
+    char path[512];
+    for (int slot = 0; slot < 4; slot++) {
+        snprintf(path, sizeof(path), "%s%c", slot < 2 ? API_PARK_PATH : API_PARK_OTHER, slot & 1 ? 't' : 'q');
+        unlink(path);
+    }
+}
+
+// Whether a file that spares reading `tokens` of a prompt is worth writing: at least `least` of them, and their
+// reading slower than writing the file and reading it back
+static int api_park_worth(int tokens, int least) {
+    if (!api_park_disk || !eng.qwen35 || tokens < least) return 0;
+    double disk = api_cost(&api_park_save) + api_cost(&api_park_load);
+    if (tokens * api_tok_s > disk) return 1;
+    say("api: no copy on the disk: it spares %d tokens (%.1f s) and the disk takes %.1f s to keep and give it back",
+        tokens, tokens * api_tok_s, disk);
+    return 0;
+}
+
+// The state after n positions written to a file (slot 0: the question's copy, 1: a tip's): 0, or -1 (nothing kept)
+static int api_park_out(int slot, int n) {
+    ApiPark p = {slot, n, ENGINE_PARK_OUT};
+    char path[512];
+    api_park_path(slot, path, sizeof(path));
+    uint64_t key = (uint64_t)time(NULL) << 24 | (++api_park_saves & 0xffffff), bytes = 0;
+    int64_t room = API_PARK_FREE(path);
+    static int room_said;
+    if (room < 0 && !room_said)
+        room_said = 1, say("api: the disk does not say how much room it has: the copies' files are written without "
+                           "keeping %d MiB free (each is rewritten in its place; removed when the app starts)",
+                           api_park_reserve);
+    double t0 = now();
+    int r = conv_blob_save(path, key, room, (uint64_t)api_park_reserve << 20, api_park_runs, &p, &bytes);
+    double s = now() - t0;
+    api_park_key[slot] = r ? 0 : key;
+    if (r) {
+        if (r > 0) say("api: no copy on the disk: %lld MiB free, %d must stay free", room >> 20, api_park_reserve);
+        else say("api: the state after %d tokens could not be written to the disk", n);
+        return -1;
+    }
+    api_cost_add(&api_park_save, s);
+    say("api: the state after %d tokens (%s) kept on the disk: %.1f MiB in %.0f ms", n,
+        slot ? "a tool call's turn" : "the question's", bytes / 1048576.0, s * 1000);
+    return 0;
+}
+
+// A file's state (n positions) put back: 0, or -1 (then the engine's state is not to be used)
+static int api_park_in(int slot, int n) {
+    if (eng.park_out_n[slot] != n) return -1;   // (something wrote before it since: the engine dropped it)
+    ApiPark p = {slot, n, ENGINE_PARK_IN};
+    char path[512];
+    api_park_path(slot, path, sizeof(path));
+    uint64_t bytes = 0;
+    double t0 = now();
+    int r = conv_blob_load(path, api_park_key[slot], api_park_runs, &p, &bytes);
+    double s = now() - t0;
+    if (r) {
+        say("api: the state kept on the disk %s", r == -2 ? "was not read back whole (a read failed or its checksum "
+                                                             "differs)" : "is not there");
+        return -1;
+    }
+    api_cost_add(&api_park_load, s);
+    say("api: the state after %d tokens put back from the disk: %.1f MiB in %.0f ms", n, bytes / 1048576.0, s * 1000);
+    return 0;
+}
+
+#ifndef GARLIC_27B
+// The tip's copy: after the question's in the dictation's work memory, when both fit
+static uint64_t api_tip_buf(void) { return eng.asr.ws_begin + ((engine_state_size(&eng) + 255) & ~255ull); }
+static int api_can_tip(void) {
+    return api_can_snap(0) && eng.asr.ws_end - eng.asr.ws_begin >= api_tip_buf() - eng.asr.ws_begin +
+                                                                       engine_state_size(&eng);
+}
 #endif
+
+// A copy put back into the engine (tip 1: the tip's, 0: the question's), if it still stands where it is: 0, or -1
+static int api_copy_load(int tip) {
+#ifdef GARLIC_27B
+    int n = tip ? api_tip_n : api_snap_n;
+    if ((tip ? api_t_where : api_q_where) == API_IN_FILE) return api_park_in(tip, n);
+    return eng.park_n == n ? engine_park_load(&eng) : -1;   // (anything that wrote before it, or past the floor)
+#else
+    if (tip && api_t_where == API_IN_FILE) return api_park_in(1, api_tip_n);
+    if (tip) return api_can_tip() ? engine_state_copy(&eng, api_tip_buf(), 0) : -1;
+    return api_can_snap(0) ? engine_state_copy(&eng, eng.asr.ws_begin, 0) : -1;
+#endif
+}
+
+// Where a new copy after head positions would go (-1: nowhere), a tip's or the question's; `tokens`: the reading it
+// spares the next request (head less where this one began)
+static int api_copy_place(int tip, int head, int tokens) {
+#ifdef GARLIC_27B
+    // (the park, unless it must keep the question's copy; else a file, when it is worth it)
+    if (api_can_snap(head) && !(tip && api_q_where == API_IN_PARK)) return API_IN_PARK;
+    return api_park_worth(tokens, tip ? API_PARK_STEP : API_PARK_ALONE) ? API_IN_FILE : -1;
+#else
+    // (the question's copy in the work memory only; the tip's there too when both fit, else in a file when worth it)
+    if (!tip) return api_can_snap(head) ? API_IN_PARK : -1;
+    if (api_can_tip()) return API_IN_PARK;
+    return api_park_worth(tokens, API_PARK_STEP) ? API_IN_FILE : -1;
+#endif
+}
+
+// The state after ids[0, head) saved for the next request: a tip's copy, or the question's (which drops the tip's)
+static void api_copy_save(int tip, int head, int where) {
+#ifdef GARLIC_27B
+    int bad = where == API_IN_PARK ? engine_park_save(&eng, head) : api_park_out(tip, head);
+#else
+    int bad = where == API_IN_FILE ? api_park_out(1, head)
+                                   : engine_state_copy(&eng, tip ? api_tip_buf() : eng.asr.ws_begin, 1);
+#endif
+    api_tip_n = 0;
+    if (tip) {   // (its ids begin with the question's copy's, which the prompt began with)
+        if (bad) return;
+        memcpy(api_snap_ids + api_snap_n, api_ids + api_snap_n, (size_t)(head - api_snap_n) * sizeof(uint32_t));
+        api_tip_n = head;
+        api_t_where = where;
+        return;
+    }
+    if (bad) {
         api_snap_n = 0;
         return;
     }
     memcpy(api_snap_ids, api_ids, (size_t)head * sizeof(uint32_t));
     api_snap_n = head;
-#ifndef GARLIC_27B
+#ifdef GARLIC_27B
+    api_q_where = where;
+#else
     api_conv_n = 0;   // (a new copy: not on the disk yet)
 #endif
 }
@@ -488,47 +858,57 @@ static int api_conv_use(int n, int head, int beyond) {
     }
     memcpy(api_snap_ids, api_ids, (size_t)at * sizeof(uint32_t));
     api_snap_n = api_conv_n = (int)at;
-    say("api: a conversation kept on the disk put back (%u tokens) in %.2f s", at, now() - t0);
+    api_tip_n = 0;
+    say("api: a conversation kept on the disk put back (%u tokens): %.1f MiB in %.0f ms", at,
+        ((double)at * api_conv.sig.per_pos + api_conv.sig.state_bytes) / 1048576.0, (now() - t0) * 1000);
     return (int)at;
 }
 
-// After a request is answered (main.c): the first copy, when it is a new one and long enough, goes to the disk with
-// the cache of its positions. Nothing has run the model since the reply, so both are still the request's.
+// After a request is answered (main.c): the question's copy, when it is a new one and long enough, goes to the disk
+// with the cache of its positions. Nothing has run the model since the reply, so both are still the request's. (A
+// tip's copy stays in memory only: the run's next request uses it there.)
 static void api_conv_keep(void) {
-    if (api_snap_n < api_conv_min || api_snap_n == api_conv_n || !api_conv_open() || !api_conv_fits()) return;
+    if (api_snap_n < api_conv_min || api_snap_n == api_conv_n || !api_conv_open() || !api_conv_fits())
+        return;
     double t0 = now();
+    ConvSlot was[CONV_SLOTS_MAX];   // (what the slot written held: a turn more of its conversation only adds)
+    memcpy(was, api_conv.slot, sizeof(was));
     int r = conv_save(&api_conv, api_snap_ids, (uint32_t)api_snap_n, (const void*)(uintptr_t)eng.asr.ws_begin,
                       engine_conv_runs, &eng);
     api_conv_n = api_snap_n;   // (kept or not: not tried again for the same copy)
-    if (r == 0)
-        say("api: the conversation (%d tokens) kept on the disk in %.2f s; %u MiB there now", api_snap_n, now() - t0,
-            (unsigned)(conv_bytes(&api_conv) >> 20));
-    else if (r < 0)
+    if (r == 0) {
+        const ConvSlot *t = &api_conv.slot[api_conv.order[0]], *o = &was[api_conv.order[0]];
+        uint64_t put = t->bytes - (o->used && o->nonce == t->nonce && o->bytes <= t->bytes ? o->bytes : 0);
+        say("api: the conversation (%d tokens) kept on the disk: %.1f MiB written in %.0f ms; %u MiB there now",
+            api_snap_n, put / 1048576.0, (now() - t0) * 1000, (unsigned)(conv_bytes(&api_conv) >> 20));
+    } else if (r < 0)
         say("api: %s", api_conv.note[0] ? api_conv.note : "the conversation could not be kept on the disk");
 }
 #endif
 
-// Reads the prompt (n ids), starting from the saved state where the prompt begins with it. Returns as api_read.
+// Reads the prompt (n ids), starting from the copy it begins with that reaches furthest. Returns as api_read.
 static int api_read_prompt(int fd, int n, int head, int tool_turn, float temp, int* cached) {
-    int same = 0, hit = 0;
-    while (same < api_snap_n && same < head && api_ids[same] == api_snap_ids[same]) same++;
+    int top = api_snap_n > 0 && api_tip_n > api_snap_n ? api_tip_n : api_snap_n, same = 0;
+    while (same < top && same < head && api_ids[same] == api_snap_ids[same]) same++;
     *cached = 0;
-#ifdef GARLIC_27B
-    // (the engine's park must still stand for those ids: anything that wrote before it or past its floor dropped it)
-    if (api_snap_n > 0 && same == api_snap_n && eng.park_n == api_snap_n && engine_park_load(&eng) == 0) {
-#else
-    if (api_snap_n > 0 && same == api_snap_n && api_can_snap(0) && engine_state_copy(&eng, eng.asr.ws_begin, 0) == 0) {
-#endif
-        *cached = api_snap_n, hit = 1;
+    int hit = 1, from_q = 0;   // (hit: the prompt began with a copy, the tip's, the question's or one on the disk)
+    if (top > api_snap_n && same == api_tip_n && api_copy_load(1) == 0) {
+        *cached = api_tip_n;
+    } else if (api_tip_n = 0, api_snap_n > 0 && same >= api_snap_n && api_copy_load(0) == 0) {
+        // (the tip's copy is dropped whatever comes next: reading writes the positions it stands for)
+        *cached = api_snap_n;
+        from_q = 1;
 #ifndef GARLIC_27B
     } else if ((*cached = api_conv_use(n, head, api_pin_at(head))) > 0) {
-        hit = 1;   // (kept on the disk, further than the second state reaches: it is the first copy now)
+        // (kept on the disk, further than the second state reaches: it is the question's copy now)
     } else if (api_pin_use(head)) {   // (another conversation with the same instructions)
         api_snap_n = 0;
         *cached = api_pin_n;
+        hit = 0;
 #endif
     } else {
         api_snap_n = 0;
+        hit = 0;
         engine_reset(&eng);
     }
     int from = *cached;
@@ -540,17 +920,30 @@ static int api_read_prompt(int fd, int n, int head, int tool_turn, float temp, i
         from = api_sys_end;
     }
 #endif
-    int keep = head > from && head < n && api_can_snap(head);   // (a new state to keep: up to this turn's assistant)
-    int r = api_read(fd, from, keep ? head : n, temp);
-    if (r || !keep) return r;
-    // (in a run of tool calls the state of the question is kept: the next request begins the same way)
-    if (!tool_turn || !hit) api_snap_save(head);
+    // A new state to keep, up to this turn's assistant: the question's copy where the turn is not a tool call's or the
+    // prompt began with no copy (as before 1.23); else the tip's, so that the run's next request reads only this turn
+    // and the results after it, while a new question, or a step the client changed, still reads from the question's.
+    int tip = tool_turn && hit, where = -1;
+    if (head > from && head < n) {
+#ifdef GARLIC_27B
+        // (a run's first tip takes the park: the question's copy, there now and just put back, goes to a file first)
+        if (tip && from_q && api_q_where == API_IN_PARK && api_can_snap(head) &&
+            api_park_worth(api_snap_n, API_PARK_STEP) && api_park_out(0, api_snap_n) == 0)
+            api_q_where = API_IN_FILE;
+#else
+        (void)from_q;
+#endif
+        where = api_copy_place(tip, head, tip ? head - api_snap_n : head);
+    }
+    int r = api_read(fd, from, where >= 0 ? head : n, temp);
+    if (r || where < 0) return r;
+    api_copy_save(tip, head, where);
     return api_read(fd, head, n, temp);
 }
 
 // After an engine error: neither kept state is trusted
 static void api_keep_none(void) {
-    api_snap_n = 0;
+    api_snap_n = api_tip_n = 0;
 #ifndef GARLIC_27B
     api_pin_n = 0;
     engine_pin_drop(&eng);
@@ -738,7 +1131,7 @@ static void api_job(ApiJob* job) {
     int read = api_read_prompt(fd, n, head, tool_turn, think ? THINK_T : (float)cr.temperature, &cached);
 #ifdef GARLIC_27B
     seed++;   // (the prompt's seed, api_read)
-    if (read == 0 && !api_snap_n && eng.qwen35) {
+    if (read == 0 && !api_snap_n && eng.qwen35 && !api_park_disk) {
         uint32_t reach;
         engine_park_room(&eng, 1, &reach);
         if (reach && head > (int)reach)
@@ -784,6 +1177,7 @@ static void api_job(ApiJob* job) {
     sb_init(&rtext);
     sb_init(&rpend);
     int in_call = text.n > 0;   // the reply is inside a tool call: its text is not streamed
+    api_lp_begin(&cr, &text);
     int produced = 0, think_n = 0, stopped = read > 0, cut = 0, in_think = think, next_look = API_LOOK;
     const char* finish = "length";
     // The tokens to write: the one a step drew, after those it kept from the MTP head's draft (the model has read
@@ -846,8 +1240,10 @@ static void api_job(ApiJob* job) {
             int lead = think && !text.n && nb > 0 && api_is_blank(bytes, nb);
             if (!lead) produced++;
             if (nb > 0 && !lead) {
+                size_t at = text.n;
                 sb_add(&text, (const char*)bytes, nb);
                 if (!in_call) sb_add(&pend, (const char*)bytes, nb);
+                api_lp_note(t, iq - 1, at, text.n, in_call);   // (its row: the step's iq-1th)
             }
 #ifdef GARLIC_27B
             if (eng.packs && !eng.pack_cur && text.p && strstr(text.p, "```") && engine_lm_pack(&eng, 1)) {
@@ -859,8 +1255,11 @@ static void api_job(ApiJob* job) {
                 const char* call = strstr(pend.p, "<tool_call>");
                 if (call) {   // the text before the call goes out (without the blank line); the call is read at the end
                     size_t before_call = api_trim_end(pend.p, (size_t)(call - pend.p));
+                    api_lp.at_call = 1;
                     if (streamed && api_stream_piece(fd, id, model, created, &pend, before_call, 0)) client_gone = 1;
+                    api_lp.at_call = 0;
                     pend.n = 0;
+                    api_lp.base = text.n;
                     in_call = 1;
                 }
             }
@@ -909,6 +1308,7 @@ static void api_job(ApiJob* job) {
         q[ne] = next_token;
         nq = ne + 1, iq = 0;
     }
+    api_lp_engine_end();   // (every way out of the loop: no more tokens, so no more logprobs)
     if (error) api_keep_none();   // (the state may be half written)
 
     // The calls the reply ended with (only when the model ended it: a call cut short is not one), and the text
@@ -941,6 +1341,7 @@ static void api_job(ApiJob* job) {
                 const char* call = strstr(text.p, "<tool_call>");
                 size_t from = call ? (size_t)(call - text.p) : text.n;
                 sb_add(&pend, text.p + from, text.n - from);
+                api_lp.base = from;
             }
             if (!n_calls && api_stream_piece(fd, id, model, created, &pend, pend.n, 0)) client_gone = 1;
             for (int i = 0; i < n_calls && !client_gone; i++) {
@@ -985,8 +1386,24 @@ static void api_job(ApiJob* job) {
         size_t tn = answer->p ? api_utf8_whole((const uint8_t*)answer->p, answer->n) : 0;
         size_t rn = rtext.p ? api_utf8_whole((const uint8_t*)rtext.p, rtext.n) : 0;
         while (rn && (rtext.p[rn - 1] == '\n' || rtext.p[rn - 1] == ' ')) rn--;
-        api_json_completion(&body, id, model, created, rtext.p ? rtext.p : "", rn, answer->p ? answer->p : "", tn,
-                            calls, n_calls, finish, n, cached, produced + think_n, think_n);
+        // logprobs: those of the tokens of the content (with calls, of the text before the first, as `before` is)
+        Sb lp;
+        sb_init(&lp);
+        if (api_lp.on && !api_lp.failed) {
+            const char* call = n_calls && text.p ? strstr(text.p, "<tool_call>") : NULL;
+            api_lp_json(&lp, 0, call && (size_t)(call - text.p) < tn ? (size_t)(call - text.p) : tn, n_calls > 0);
+        }
+        int lp_mode = !api_lp.on ? 0 : api_lp.failed || lp.oom ? 2 : 1;
+        api_json_completion_lp(&body, id, model, created, rtext.p ? rtext.p : "", rn, answer->p ? answer->p : "", tn,
+                               calls, n_calls, finish, n, cached, produced + think_n, think_n, lp_mode,
+                               lp.p ? lp.p : "", lp_mode == 1 ? lp.n : 0);
+        if (body.oom && lp_mode == 1) {   // (out of memory with them: the reply without them)
+            sb_free(&body);
+            sb_init(&body);
+            api_json_completion_lp(&body, id, model, created, rtext.p ? rtext.p : "", rn, answer->p ? answer->p : "",
+                                   tn, calls, n_calls, finish, n, cached, produced + think_n, think_n, 2, "", 0);
+        }
+        sb_free(&lp);
         sb_str(&head_s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ");
         sb_int(&head_s, (long long)body.n);
         sb_str(&head_s, "\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
@@ -998,13 +1415,20 @@ static void api_job(ApiJob* job) {
         sb_free(&head_s);
     }
     api_free_tool_calls(calls, n_calls);
+    api_lp_report();
+    api_lp_free();
     sb_free(&before);
     sb_free(&text);
     sb_free(&pend);
     sb_free(&rtext);
     sb_free(&rpend);
 #ifdef GARLIC_27B
-    if (api_snap_n && eng.park_n != api_snap_n) {   // (the reply wrote where the copy was)
+    // (the reply wrote where a copy in the park was: past its floor)
+    if (api_snap_n && api_tip_n > api_snap_n && api_t_where == API_IN_PARK && eng.park_n != api_tip_n) {
+        say("api: the reply reached position %u, where the copy at the tool call's turn was: not kept", eng.park_floor);
+        api_tip_n = 0;
+    }
+    if (api_snap_n && api_q_where == API_IN_PARK && eng.park_n != api_snap_n && api_tip_n <= api_snap_n) {
         say("api: the reply reached position %u, where the copy for the next request was: nothing kept", eng.park_floor);
         api_snap_n = 0;
     }

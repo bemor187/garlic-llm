@@ -129,6 +129,28 @@ void api_json_chunk_usage(Sb* out, const char* id, const char* model, long long 
 // The error object: {"error": {"message", "type", "code"}}.
 void api_json_error(Sb* out, const char* message, const char* type, const char* code);
 
+// ---- logprobs ---------------------------------------------------------------------------------------------------------
+// A token's text and log-probability
+typedef struct {
+    const uint8_t* bytes;
+    int nb;
+    float logprob;
+} ApiLpToken;
+// One entry of logprobs.content: {"token", "logprob", "bytes", "top_logprobs": [{"token", "logprob", "bytes"}, ...]}.
+// A token whose bytes are not whole UTF-8 characters by themselves (a character split between tokens) is written as
+// "bytes:\xe2\x80" (its bytes are in "bytes" either way). top: n_top alternatives, most likely first.
+void api_json_logprob(Sb* out, const ApiLpToken* tok, const ApiLpToken* top, int n_top);
+// api_json_completion with the choice's logprobs: lp_mode 0 none (not asked for), 1 {"content": [lp]} (lp: the
+// entries, api_json_logprob's, joined with commas; lp_len 0: none), 2 null (asked for, but there is no exact number).
+void api_json_completion_lp(Sb* out, const char* id, const char* model, long long created, const char* reasoning,
+                            size_t rlen, const char* text, size_t tlen, const ApiToolCall* calls, int n_calls,
+                            const char* finish, int prompt_tokens, int cached_tokens, int completion_tokens,
+                            int reasoning_tokens, int lp_mode, const char* lp, size_t lp_len);
+// api_json_chunk with the logprobs of the tokens in this piece of the answer (lp as above; NULL or lp_len 0: none).
+void api_json_chunk_lp(Sb* out, const char* id, const char* model, long long created, const char* role,
+                       const char* reasoning, size_t rlen, const char* text, size_t tlen, const char* finish,
+                       const char* lp, size_t lp_len);
+
 // ---- chat request -------------------------------------------------------------------------------------------------
 // A request is read into a pool of API_MAX_NODES nodes (64 bytes each), and one 8 times bigger while that is too
 // small, up to API_MAX_VALUES (4 MiB): an agent's request (a long conversation, many tools with their JSON schemas)
@@ -159,7 +181,12 @@ typedef struct {
     // or reasoning_effort ("none" and "minimal" mean 0); -1 if none of them (the console's own setting decides).
     int think;
     char model[64];             // the request's "model" (cut to 63 bytes), "" if it has none
+    int logprobs;               // 1: the answer's tokens with their log-probabilities (logprobs.content)
+    int top_logprobs;           // and this many most likely tokens for each (0 .. API_TOP_LOGPROBS)
 } ChatRequest;
+
+#define API_TOP_LOGPROBS 20     // top_logprobs at most, as OpenAI's
+#define API_LP_MAX_JSON (4 << 20)   // a whole reply's logprobs at most, in bytes of JSON (more: null)
 
 // Whether a request's "model" names a model: its id, in any case, or any text that holds the model's tag ("27b") in
 // any case. An empty one names none.

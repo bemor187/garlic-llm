@@ -546,6 +546,7 @@ static int spec_wait(Engine* e, double expect) {
     __asm__ volatile("mfence" ::: "memory");
     __asm__ volatile("lfence" ::: "memory");
     e->last_gpu_seconds = (double)(e->stamps[1] - e->stamps[0]) / 100.0e6;
+    if (e->last_gpu_seconds > e->sub_longest) e->sub_longest = e->last_gpu_seconds;
     return 0;
 }
 
@@ -787,6 +788,10 @@ int engine_spec_step(Engine* e, uint32_t tok, int pos, float temperature, uint32
     *n_out = (int)j;
     *next = engine_token_of(e, nx);
     e->last_row = nx;
+    // (the rows of the tokens kept and of the one drawn: the draft below writes its own logits, not these)
+    e->lp_rows = s->L, e->lp_ld = (uint64_t)e->t[e->head_idx].rows * 4, e->lp_n = j + 1;
+    for (uint32_t i = 0; i < j; i++) e->lp_row[i] = d[i];
+    e->lp_row[j] = nx;
     s->cycles++, s->proposed += K, s->kept += j, s->tokens += j + 1;
     // the head over the new pairs (h_pos+r, x_pos+r+1), r = 0..j (the last with the token just drawn), and a draft
     int stop = 0;
