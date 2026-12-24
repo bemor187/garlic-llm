@@ -1,5 +1,8 @@
 # HANDOFF — DarkGarlic vision (image input) for Qwen3.5-9B
 
+**Standing rule for every agent:** After each work session, add detailed updates (what changed, what works, what's next, honest limits) to `promotion.md` for the promotion team. Then re-add this exact note to the top of this handoff file whenever you rewrite it.
+
+
 Branch: `darkgarlic`. Target model: `huihui-ai/Huihui-Qwen3.5-9B-abliterated` (same architecture as `Qwen/Qwen3.5-9B`).
 Goal: let the PS4 app and the OpenAI-compatible API accept an image and have the 9B answer about it, fully offline.
 
