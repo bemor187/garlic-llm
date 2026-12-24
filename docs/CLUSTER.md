@@ -49,6 +49,8 @@ What you gain is quality: Qwen3.5-27B against 9B. Speed only goes up when severa
 
 If `/data/darkgarlic/model.idx` exists, the engine uses it instead of the packaged one. Without the trailer it is treated as a whole model. That also lets you try any other converted model without rebuilding the package.
 
+Since upstream 1.21 the app also has a models folder (`/data/garlic/models/<name>/`, other Qwen3.5-9B weights picked at start-up). The two are kept apart: when `/data/darkgarlic/model.idx` exists, the engine loads it and the app does not show the models folder's chooser; on a console without it the chooser works as upstream's. A cluster shard also turns off what would copy only this console's layers: the saved system-prompt state, the API's second saved state and parked state, and keeping a conversation on the disk.
+
 ### Wire protocol (`cluster_proto.h`)
 
 Every message is a 40-byte little-endian header followed by a payload. The header holds `magic "DGCL", version, op, seq, pos0, n, flags, temperature, seed, payload, check`. `check` is the FNV-1a hash of the payload, so a framing bug produces an error message instead of a wrong answer.
