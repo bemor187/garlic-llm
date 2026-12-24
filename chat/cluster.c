@@ -109,7 +109,7 @@ static void hello_of(const Engine* e, ClusterHello* h) {
     h->n_layers = e->n_layers, h->hidden = e->hidden, h->vocab = e->vocab;
     h->flags = (e->has_embed ? 1u : 0u) | (e->has_lm ? 2u : 0u);
     memcpy(h->name, e->shard_name, 31);
-    h->fingerprint = e->idx_hash;
+    h->fingerprint = e->shard_fp;
 }
 
 // ---- head ----------------------------------------------------------------------------------------------------------

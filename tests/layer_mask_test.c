@@ -46,6 +46,13 @@ int main(void) {
     CHECK(garlic_layer_full(1, 0x1u, 32) == 0);
     CHECK(garlic_layer_full(1, 0x1u, 63) == 0);
 
+    // A 64-bit mask (upstream's 27B index) is read as it is, past layer 31 too.
+    const uint64_t m64 = 0x8888888888888888ull;
+    for (uint32_t i = 0; i < 64; i++) CHECK(garlic_layer_full(1, m64, i) == (((i + 1) % 4) == 0));
+    CHECK(garlic_layer_full(1, 1ull << 40, 40) == 1);
+    CHECK(garlic_layer_full(1, 1ull << 40, 43) == 0);
+    CHECK(garlic_layer_full(1, 1ull << 40, 70) == 0);
+
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;
 }
