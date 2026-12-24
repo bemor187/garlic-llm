@@ -50,8 +50,8 @@ The branches:
 | Item | Status | Notes |
 |---|---|---|
 | OpenAI-compatible API | **done** (`darkgarlic`) | `/v1/chat/completions` with streaming, `/v1/models`, `/health`, optional API key. |
-| Ollama-compatible API | **in this branch** | `/api/chat`, `/api/generate`, `/api/tags`, `/api/show` and `/api/version` on port 8080, the same socket as the OpenAI API. Point a client at `OLLAMA_HOST=http://<ps4>:8080`. Streaming is NDJSON and `stream` defaults to true. `options.num_predict` of -1 is capped at 4096. Port 11434 is not opened: the console accepts on one blocking socket. |
-| Tool / function calling in the API | **in this branch** | Qwen3.5 XML tool calls on port 8080. A request with `tools` renders the chat template and the reply returns OpenAI `tool_calls` (`finish_reason` `tool_calls`) or Ollama `tool_calls` with arguments as an object. The tool XML is not streamed. |
+| Ollama-compatible API | **in this branch** | `/api/chat`, `/api/generate`, `/api/tags`, `/api/show` and `/api/version` on port 8080, the same socket as the OpenAI API. Point a client at `OLLAMA_HOST=http://<ps4>:8080`. Streaming is NDJSON and `stream` defaults to true. `options.num_predict` of -1 is capped at 4096. Port 11434 is not opened. Since the 1.23 sync an Ollama request is turned into an OpenAI one (`chat/api_ollama.c`), runs on upstream's API code, and its reply is turned back into Ollama's JSON. |
+| Tool / function calling in the API | **upstream (1.21+)** | Upstream's tool calls (with tool-call chains since 1.23) replace this branch's own. Ollama requests get them too: Ollama `tool_calls` with arguments as an object. |
 | Anthropic-compatible `/v1/messages` | **later** | A thin mapping on top of the same job queue. |
 | Embeddings endpoint | **later** | The last hidden row, mean-pooled. That's enough for small local RAG. |
 | Documents from USB (RAG) | **later** | Index text files from `/mnt/usb0` and put the relevant passages into the prompt. |

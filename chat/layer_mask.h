@@ -4,14 +4,17 @@
 // Qwen3-14B has 40 layers while Qwen3.5-27B has 64, so the mask alone cannot name those layers.
 // For a layer past the mask, continue the interval of the first 32 bits when they are a regular
 // pattern. A mask that is not a regular interval reports layers >= 32 as not full.
+// Since upstream 1.22 full_mask is 64 bits (its Ternary Bonsai 27B index stores all 64 layers): a mask with any
+// bit above 31 is read as it is, and only a 32-bit mask is continued past layer 31.
 #ifndef CHAT_LAYER_MASK_H
 #define CHAT_LAYER_MASK_H
 
 #include <stdint.h>
 
-static inline int garlic_layer_full(int qwen35, uint32_t full_mask, uint32_t i) {
+static inline int garlic_layer_full(int qwen35, uint64_t full_mask, uint32_t i) {
     if (!qwen35) return 1;
     if (i < 32) return (int)((full_mask >> i) & 1u);
+    if (full_mask >> 32) return i < 64 ? (int)((full_mask >> i) & 1u) : 0;
     uint32_t interval = 0;
     for (uint32_t b = 0; b < 32; b++) {
         if ((full_mask >> b) & 1u) {
